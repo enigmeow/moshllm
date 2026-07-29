@@ -83,9 +83,11 @@ async fn messages(State(s): State<Spike>, headers: HeaderMap, body: String) -> R
         let mut held: Vec<bytes::Bytes> = Vec::new();
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         ping.tick().await; // consume immediate first tick
+        let mut housekeep = tokio::time::interval(Duration::from_millis(500));
+        let mut upstream_done = false;
         loop {
             tokio::select! {
-                chunk = stream.next() => match chunk {
+                chunk = stream.next(), if !upstream_done => match chunk {
                     Some(Ok(b)) => {
                         if s2.in_outage() {
                             held.push(b);
@@ -96,12 +98,20 @@ async fn messages(State(s): State<Spike>, headers: HeaderMap, body: String) -> R
                             if tx.send(Ok(b)).await.is_err() { return; }
                         }
                     }
-                    Some(Err(e)) => { tracing::error!("stream error: {e}"); return; }
+                    Some(Err(e)) => {
+                        tracing::error!("stream error: {e}");
+                        upstream_done = true;
+                    }
                     None => {
-                        for h in held.drain(..) {
-                            let _ = tx.send(Ok(h)).await;
+                        if s2.in_outage() {
+                            tracing::warn!(
+                                "upstream completed during outage; holding {} chunks until the window ends",
+                                held.len()
+                            );
+                        } else {
+                            tracing::info!("upstream completed");
                         }
-                        return;
+                        upstream_done = true;
                     }
                 },
                 _ = ping.tick() => {
@@ -116,6 +126,17 @@ async fn messages(State(s): State<Spike>, headers: HeaderMap, body: String) -> R
                             if tx.send(Ok(h)).await.is_err() { return; }
                         }
                         tracing::info!("outage ended; flushed held chunks");
+                    }
+                }
+                _ = housekeep.tick() => {
+                    if !s2.in_outage() && !held.is_empty() {
+                        for h in held.drain(..) {
+                            if tx.send(Ok(h)).await.is_err() { return; }
+                        }
+                        tracing::info!("outage ended; flushed held chunks");
+                    }
+                    if upstream_done && !s2.in_outage() && held.is_empty() {
+                        return;
                     }
                 }
             }
