@@ -15,7 +15,9 @@
 - **SQLite on both ends.** No Postgres anywhere in v0.
 - **A credential is never written to disk, never logged, and never included in `body_hash`.** It exists only in process memory, keyed by `request_id`.
 - `body_hash` is `sha256` over the **request body bytes only** — never headers, never credentials.
-- Default ping cadence **15 seconds**, configurable. Final default is set from the Phase 0 measurement in Task 3.
+- Default ping cadence **15 seconds**, configurable. Confirmed by Phase 0: 20 consecutive pings at this cadence sustained the stream for ~295s.
+- **Measured ceiling: Claude Code aborts a ping-only stream at ~295–310s** with `API Error: Response stalled mid-stream`. Outages beyond ~5 minutes end the local request regardless of what the relay does; the relay still holds the complete response in its event log, but the client has hung up and v0 cannot hand it back. This is a stated boundary, not a bug to fix.
+- **Claude Code retries failed requests itself** (observed ~10 attempts, recovering). Prefer an honest error over a plausible-looking success: an error the client can classify and retry beats a fabricated value it will trust.
 - Default retention **1 hour after terminal status**, configurable.
 - Gateway binds `127.0.0.1:7345` by default. Never a non-loopback interface without explicit configuration.
 - Header forward-allowlist only: `anthropic-version`, `anthropic-beta` (values forwarded intact), `Authorization`, `x-api-key`, `content-type`, `X-Claude-Code-Session-Id`, `X-Claude-Code-Agent-Id`, `X-Claude-Code-Parent-Agent-Id`. Everything else is dropped.
@@ -436,7 +438,32 @@ Record one of:
 
 Also record the `count_tokens` decision: keep the queued behavior from design §4.2, or switch to a local tokenizer estimate.
 
-**Gate decision:** _____
+**Gate decision:** **PROCEED WITH CHANGE** (recorded 2026-07-29)
+
+Measured (raw data and reconstruction in `spike/measure/results.md`):
+
+| Question | Answer |
+|---|---|
+| Pro/Max subscription auth through a custom `ANTHROPIC_BASE_URL` | Works |
+| Ping-only tolerance | **~295-310s**, 20 pings at 15s cadence |
+| Mid-message replay after silence | Accepted, in order, no duplication |
+| `count_tokens` under stall | Session survives both orderings; client self-retries |
+
+Three changes carried into the plan rather than deferred:
+
+1. Global Constraints gain the ~295-310s ceiling as a stated boundary, and the
+   observation that Claude Code self-retries.
+2. Task 13's `count_tokens` no longer answers `200` with `{}` when no upstream
+   payload arrived — it returns a `502` with an Anthropic-shaped error body. The
+   client retries and recovers; a fabricated zero it would trust.
+3. `ping_interval_secs` default stays 15s. Not re-tuned: the stall fired *despite*
+   pings at that cadence, which suggests the detector tracks content progress
+   rather than bytes, so cadence is unlikely to move the ceiling. Left as a
+   config field, not a load-bearing knob. Untested -- see below.
+
+Not measured, and deliberately not blocking: whether a faster ping cadence
+extends the ceiling. It would need the spike's hardcoded 15s parameterized. If
+the ~5 minute limit ever needs to move, that is the first experiment to run.
 
 - [ ] **Step 6: Commit**
 
@@ -4045,17 +4072,41 @@ async fn count_tokens(
     state.streams.unregister(&id);
 
     // The relay forwards count_tokens' single JSON payload as one event.
+    //
+    // AMENDED per Phase 0 measurement: never answer 200 with an empty object.
+    // Claude Code retries a failed count_tokens on its own (observed: ~10
+    // attempts, recovering), so an honest error is strictly better than a
+    // plausible lie — a `{}` body could be read as a legitimate token count of
+    // zero. The spike's bare `502` with no body was survivable but cost the
+    // client two wasted attempts because there was nothing to classify, so
+    // return an Anthropic-shaped error body too.
     let payload = collected
         .lines()
         .find_map(|l| l.strip_prefix("data: "))
-        .unwrap_or("{}")
-        .to_string();
+        .map(|s| s.to_string());
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/json")
-        .body(Body::from(payload))
-        .unwrap()
+    match payload {
+        Some(p) if p.trim() != "{}" && !p.trim().is_empty() => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(p))
+            .unwrap(),
+        _ => {
+            tracing::warn!(%id, "count_tokens produced no upstream payload");
+            let body = serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": "moshllm: upstream token count unavailable"
+                }
+            });
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    }
 }
 
 fn header_str(map: &HeaderMap, name: &str) -> Option<String> {

@@ -41,3 +41,32 @@ once the runs are done.
 > the ceiling is minutes, not seconds. §17.2's 60s train-tunnel case passes with
 > roughly 5x margin.
 
+
+## count_tokens under stall (plan Task 3)
+
+| Stall | Behavior | Session survived | Reacted after | When |
+|---|---|---|---|---|
+| 60s | proceeded | yes | — | 2026-07-29T17:52:27 |
+| 61s | retried | yes | — | 2026-07-29T17:54:33 |
+| Turn already in flight, then stall | paused, then recovered | **yes** | No user-visible error at all |
+| Stall open first, then prompt | API error -> `502 status code (no body) - Retrying in 0s - attempt 3/10` -> recovered | **yes** | Claude Code retried on its own, up to 10 attempts |
+
+> **Plan §4.2 holds: queueing `count_tokens` is safe.** A stalled or failed token
+> count does not kill the session under either ordering. The local-estimate
+> alternative is not needed.
+>
+> **The load-bearing discovery is the retry loop.** Claude Code retries failed
+> calls itself, ~10 attempts, and recovers. That directly supports two other
+> design decisions: surfacing a 401 as an in-stream `authentication_error` so the
+> client refreshes and retries (§3.2), and translating post-header failures into
+> in-stream errors rather than HTTP statuses (§4.3). The client is a cooperative
+> retrier, not a fragile one.
+>
+> **New finding — the empty-bodied 502 is a defect to avoid.** That 502 came from
+> the spike's own error path (`StatusCode::BAD_GATEWAY` + `Body::empty()`).
+> Survivable, but it cost the client two wasted attempts before it recovered
+> because there was no error body to classify. Plan Task 13's `count_tokens`
+> handler is worse: on a missing upstream response it returns **200 with `{}`**,
+> which Claude Code could read as a legitimate token count of zero. Amended --
+> see Task 13.
+
