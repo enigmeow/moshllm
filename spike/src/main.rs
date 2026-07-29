@@ -35,6 +35,7 @@ async fn main() {
     let app = Router::new()
         .route("/v1/messages", post(messages))
         .route("/spike/outage", post(outage))
+        .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:7345").await.unwrap();
     tracing::info!("spike listening on 127.0.0.1:7345");
@@ -129,4 +130,36 @@ async fn messages(State(s): State<Spike>, headers: HeaderMap, body: String) -> R
             tokio_stream::wrappers::ReceiverStream::new(rx),
         ))
         .unwrap()
+}
+
+async fn count_tokens(State(s): State<Spike>, headers: HeaderMap, body: String) -> Response {
+    // Hold for the duration of any active outage, then answer for real.
+    while s.in_outage() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post("https://api.anthropic.com/v1/messages/count_tokens")
+        .header("content-type", "application/json")
+        .body(body);
+    for name in ["authorization", "x-api-key", "anthropic-version", "anthropic-beta"] {
+        if let Some(v) = headers.get(name) {
+            req = req.header(name, v);
+        }
+    }
+    match req.send().await {
+        Ok(r) => {
+            let status = r.status();
+            let text = r.text().await.unwrap_or_default();
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(text))
+                .unwrap()
+        }
+        Err(_) => Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::empty())
+            .unwrap(),
+    }
 }
