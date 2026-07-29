@@ -13,6 +13,10 @@ OUTCOME="${2:?missing outcome}"
 PINGS="${3:-?}"
 FLUSHED="${4:-?}"
 ERRTEXT="${5:-}"
+# Silence actually sustained, derived from the ping count. For an aborted run
+# this is the real result; the requested window is only an upper bound.
+HELD="${6:-}"
+[ -z "$HELD" ] && HELD="?" || HELD="${HELD}s"
 
 # Keep the table cell intact if the error text contains a pipe.
 ERRTEXT="${ERRTEXT//|/\\|}"
@@ -28,11 +32,12 @@ once the runs are done.
 
 ## Ping tolerance (plan Task 2)
 
-| Outage | Outcome | Pings | Flushed | Client error | When |
-|---|---|---|---|---|---|
+| Requested | Silence held | Outcome | Pings | Flushed | Client error | When |
+|---|---|---|---|---|---|---|
 HEADER
 fi
 
-printf '| %ss | %s | %s | %s | %s | %s |\n' \
-  "$SECS" "$OUTCOME" "$PINGS" "$FLUSHED" "$ERRTEXT" "$(date +%Y-%m-%dT%H:%M:%S)" \
+printf '| %ss | %s | %s | %s | %s | %s | %s |\n' \
+  "$SECS" "$HELD" "$OUTCOME" "$PINGS" "$FLUSHED" "$ERRTEXT" \
+  "$(date +%Y-%m-%dT%H:%M:%S)" \
   >> "$OUT"
