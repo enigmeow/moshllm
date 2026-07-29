@@ -56,6 +56,7 @@ TAIL=$(tail -c +"$((START_BYTES + 1))" "$LOG")
 PINGS=$(printf '%s' "$TAIL" | grep -c 'emitted keepalive ping' || true)
 FLUSHED=$(printf '%s' "$TAIL" | grep -c 'outage ended; flushed held chunks' || true)
 STREAM_ERR=$(printf '%s' "$TAIL" | grep -ci 'stream error\|upstream error' || true)
+HELD_THROUGH=$(printf '%s' "$TAIL" | grep -c 'upstream completed during outage' || true)
 
 EXPECTED_PINGS=$(( SECS / 15 ))
 
@@ -63,17 +64,48 @@ echo
 echo "──────── spike-side results for a ${SECS}s outage ────────"
 printf '  keepalive pings emitted : %s (expected roughly %s at 15s cadence)\n' "$PINGS" "$EXPECTED_PINGS"
 printf '  held chunks flushed     : %s\n' "$FLUSHED"
+printf '  upstream finished early : %s\n' "$HELD_THROUGH"
 printf '  upstream/stream errors  : %s\n' "$STREAM_ERR"
 echo
 
+# Validity gate. A run is only a measurement of THIS window if the client was
+# actually starved for the whole window. Two independent signals confirm it:
+# the outage-end flush fired, and the ping count is consistent with the window.
+VALID=yes
 if [ "$PINGS" -eq 0 ]; then
-  echo "  WARNING: zero pings. Either no request was in flight when you"
-  echo "  injected, or the outage was shorter than one 15s tick."
+  VALID=no
+  echo "  INVALID: zero pings. Either no request was in flight when you"
+  echo "  injected, or the window was shorter than one 15s tick."
+elif [ "$FLUSHED" -eq 0 ]; then
+  VALID=no
+  echo "  INVALID: the outage-end flush never fired, so the response did not"
+  echo "  survive to the end of the window. Whatever the client did, it was"
+  echo "  not a reaction to ${SECS}s of silence."
+elif [ "$PINGS" -lt $(( EXPECTED_PINGS - 1 )) ]; then
+  VALID=no
+  printf '  INVALID: %s pings is well short of the ~%s a %ss window should\n' \
+    "$PINGS" "$EXPECTED_PINGS" "$SECS"
+  echo "  produce. The client was starved for less time than you asked for."
+fi
+
+if [ "$VALID" = "yes" ]; then
+  echo "  VALID: client was starved for the full window."
+else
+  echo
+  echo "  Do not treat this row as a measurement of ${SECS}s. Re-run it."
+fi
+
+if [ "$HELD_THROUGH" -gt 0 ]; then
+  echo
+  echo "  NOTE: Anthropic finished generating before the window ended. The"
+  echo "  spike held the backlog and kept pinging, which is correct — this is"
+  echo "  still a valid ${SECS}s silence test."
 fi
 if [ "$STREAM_ERR" -gt 0 ]; then
+  echo
   echo "  NOTE: the spike logged an upstream error. Anthropic may have closed"
-  echo "  the connection from its side — that is a different failure from"
-  echo "  Claude Code timing out, and worth distinguishing in your notes."
+  echo "  the connection from its side — a different failure from Claude Code"
+  echo "  timing out, and worth distinguishing in your notes."
 fi
 
 cat <<'ASK'
@@ -88,6 +120,10 @@ ASK
 
 read -r -p "Outcome [completed/errored/hung]: " OUTCOME
 read -r -p "Client-visible error text, if any (blank if none): " ERRTEXT
+
+if [ "$VALID" = "no" ]; then
+  OUTCOME="INVALID($OUTCOME)"
+fi
 
 "$REPO/spike/measure/record.sh" \
   "$SECS" "$OUTCOME" "$PINGS" "$FLUSHED" "$ERRTEXT"
