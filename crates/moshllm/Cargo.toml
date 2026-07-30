@@ -3,6 +3,14 @@ name = "moshllm"
 edition.workspace = true
 version.workspace = true
 
+[lib]
+name = "moshllm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moshllm"
+path = "src/main.rs"
+
 [dependencies]
 moshllm-proto = { path = "../moshllm-proto" }
 anyhow.workspace = true
@@ -23,3 +31,6 @@ tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+moshllm-proto = { path = "../moshllm-proto" }

@@ -99,7 +99,14 @@ async fn messages(
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
         .header("x-moshllm-request-id", id.to_string())
-        .body(Body::from_stream(ping_wrapped(rx, ping, link)))
+        .body(Body::from_stream(ping_wrapped(
+            rx,
+            ping,
+            link,
+            state.journal.clone(),
+            state.streams.clone(),
+            id.clone(),
+        )))
         .unwrap()
 }
 
@@ -108,30 +115,73 @@ async fn messages(
 /// stay silent, matching Anthropic's own cadence.
 ///
 /// Implemented over a channel plus a spawned pump rather than `async-stream`, to
-/// avoid the extra dependency. Task 15 extends this function to also handle
-/// client disconnect.
+/// avoid the extra dependency. Also detects client disconnect (`tx.send`
+/// failing) and decides how — or whether — to cancel the request. See the
+/// module-level notes on the three disconnect outcomes.
 fn ping_wrapped(
     mut rx: tokio::sync::mpsc::Receiver<String>,
     interval: Duration,
     link: LinkHandle,
+    journal: Arc<Journal>,
+    streams: StreamRouter,
+    id: RequestId,
 ) -> tokio_stream::wrappers::ReceiverStream<Result<String, std::io::Error>> {
     let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(64);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.tick().await;
-        loop {
+        let client_gone = loop {
             tokio::select! {
                 chunk = rx.recv() => match chunk {
-                    Some(c) => { if tx.send(Ok(c)).await.is_err() { return; } }
-                    None => return,
+                    Some(c) => {
+                        if tx.send(Ok(c)).await.is_err() {
+                            break true; // Claude Code dropped the response
+                        }
+                    }
+                    None => break false, // request reached a terminal frame
                 },
                 _ = ticker.tick() => {
                     if !link.is_connected() && tx.send(Ok(sse::PING.to_string())).await.is_err() {
-                        return;
+                        break true;
                     }
                 }
             }
+        };
+
+        if !client_gone {
+            streams.unregister(&id);
+            return;
         }
+
+        // Claude Code closed the local request. Decide whether the relay needs
+        // to hear about it at all.
+        let never_sent = journal
+            .load_active()
+            .await
+            .ok()
+            .and_then(|active| {
+                active.iter().find(|r| r.request_id == id).map(|r| !r.sent_upstream)
+            })
+            .unwrap_or(false);
+
+        if never_sent {
+            // Purely local: the relay has never seen this request, so cancelling
+            // means deleting it. Sending cancel_request would be worse than
+            // useless — the reconnect path would first have to start it.
+            let _ = journal.forget(&id).await;
+            tracing::info!(request_id = %id, "client disconnected; queued request dropped locally");
+        } else if link.is_connected() {
+            link.send(Frame::CancelRequest(moshllm_proto::CancelRequest {
+                request_id: id.clone(),
+                client_seq: 2,
+                reason: "client_disconnected".into(),
+            }));
+            let _ = journal.mark_terminal(&id, "canceled").await;
+        } else {
+            let _ = journal.queue_cancel(&id, "client_disconnected").await;
+            tracing::info!(request_id = %id, "client disconnected during outage; cancel queued");
+        }
+        streams.unregister(&id);
     });
     tokio_stream::wrappers::ReceiverStream::new(out_rx)
 }

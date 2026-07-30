@@ -1,10 +1,5 @@
-mod auth;
-mod config;
-mod gateway;
-mod headers;
-mod relay;
-
 use clap::{Parser, Subcommand};
+use moshllm::{auth, config, gateway, relay};
 
 #[derive(Parser)]
 #[command(name = "moshllm", about = "Resumable proxy for Claude over unstable networks")]
