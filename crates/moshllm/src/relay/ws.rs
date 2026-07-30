@@ -4,20 +4,34 @@ use crate::relay::devices::DeviceRegistry;
 use crate::relay::eventlog::EventLog;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use moshllm_proto::{AuthChallenge, Frame, HelloAck};
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Ceiling on connections mid-handshake (upgraded but not yet authenticated).
+/// Each such connection can buffer up to `MAX_INBOUND_MESSAGE_BYTES` before the
+/// relay has any reason to trust it, so worst-case pre-auth memory is
+/// `MAX_CONCURRENT_HANDSHAKES * MAX_INBOUND_MESSAGE_BYTES` = 4 * 40 MiB = 160 MiB.
+/// Single-tenant self-hosted means one gateway and a handful of devices, so 4
+/// concurrent handshakes is generous for legitimate use while bounding what an
+/// unauthenticated peer can make the relay hold.
+const MAX_CONCURRENT_HANDSHAKES: usize = 4;
 
 #[derive(Clone)]
 pub struct RelayState {
     pub cfg: Config,
     pub log: Arc<EventLog>,
     pub devices: Arc<DeviceRegistry>,
+    /// Bounds concurrent not-yet-authenticated connections. See
+    /// `MAX_CONCURRENT_HANDSHAKES`.
+    pub handshake_limiter: Arc<Semaphore>,
 }
 
 pub async fn serve(
@@ -26,7 +40,8 @@ pub async fn serve(
     devices: Arc<DeviceRegistry>,
 ) -> anyhow::Result<()> {
     let bind = cfg.relay_bind;
-    let state = RelayState { cfg, log, devices };
+    let handshake_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let state = RelayState { cfg, log, devices, handshake_limiter };
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/link", get(upgrade))
@@ -46,17 +61,39 @@ pub async fn serve(
 const MAX_INBOUND_MESSAGE_BYTES: usize = 40 << 20;
 
 async fn upgrade(ws: WebSocketUpgrade, State(state): State<RelayState>) -> Response {
+    // Acquired here, before the WebSocket upgrade completes, rather than at the
+    // top of `session`: a plain HTTP 503 costs less than finishing the upgrade
+    // handshake only to close the socket immediately after. `try_acquire_owned`
+    // (not `acquire`) so an exhausted limiter rejects immediately instead of
+    // queuing callers — queuing would let an attacker accumulate waiters.
+    let permit = match state.handshake_limiter.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            tracing::warn!("rejecting /link connection: handshake concurrency limit reached");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
     ws.max_message_size(MAX_INBOUND_MESSAGE_BYTES)
         .max_frame_size(MAX_INBOUND_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
-            if let Err(e) = session(socket, state).await {
+            if let Err(e) = session(socket, state, permit).await {
                 tracing::warn!(error = %e, "link session ended");
             }
         })
 }
 
 /// Run the handshake, then hand off to the frame loop.
-async fn session(socket: WebSocket, state: RelayState) -> anyhow::Result<()> {
+///
+/// `handshake_permit` bounds concurrent not-yet-authenticated connections (see
+/// `MAX_CONCURRENT_HANDSHAKES`). It is dropped right after `hello_ack` is sent,
+/// not held for the session's lifetime: a handful of long-lived authenticated
+/// gateway connections must not permanently occupy handshake slots and lock out
+/// every later connection attempt.
+async fn session(
+    socket: WebSocket,
+    state: RelayState,
+    handshake_permit: OwnedSemaphorePermit,
+) -> anyhow::Result<()> {
     let (mut sink, mut stream) = socket.split();
 
     // 1. Expect `hello`.
@@ -124,6 +161,10 @@ async fn session(socket: WebSocket, state: RelayState) -> anyhow::Result<()> {
     )
     .await?;
 
+    // Authentication succeeded: release the handshake slot before the
+    // (potentially long-lived) frame loop takes over.
+    drop(handshake_permit);
+
     crate::relay::registry::run_frame_loop(sink, stream, state, resp.client_id).await
 }
 
@@ -153,4 +194,42 @@ pub fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exercises the semaphore mechanics `upgrade`/`session` rely on, in
+    /// isolation from both. A test through `session` itself needs a live
+    /// `WebSocket`, which is unavailable until the in-process harness a later
+    /// task builds; this instead proves the limiting logic directly: once
+    /// `MAX_CONCURRENT_HANDSHAKES` permits are held, the next `try_acquire`
+    /// is rejected rather than queued, and releasing one permit immediately
+    /// frees a slot for the next connection -- the same sequence `session`
+    /// performs by dropping its permit right after `hello_ack`.
+    #[test]
+    fn handshake_limiter_rejects_beyond_the_configured_ceiling() {
+        let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HANDSHAKES {
+            permits.push(
+                limiter.clone().try_acquire_owned().expect("should have a free slot"),
+            );
+        }
+
+        assert!(
+            limiter.clone().try_acquire_owned().is_err(),
+            "a 5th concurrent handshake attempt must be rejected immediately, not queued"
+        );
+
+        // Releasing one permit -- as `session` does right after `hello_ack` --
+        // frees a slot for the next connection.
+        drop(permits.pop().unwrap());
+        assert!(
+            limiter.try_acquire_owned().is_ok(),
+            "a released slot must immediately become available again"
+        );
+    }
 }
