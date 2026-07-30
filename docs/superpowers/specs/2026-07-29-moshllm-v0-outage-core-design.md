@@ -1,7 +1,7 @@
 # moshllm v0: outage-survival core — design decisions
 
 Date: 2026-07-29
-Status: approved for planning
+Status: approved; Phase 0 executed, gate passed (see §2.1)
 Base document: [`moshllm.md`](../../../moshllm.md)
 
 This document does not restate `moshllm.md`. It records the decisions that change
@@ -73,6 +73,45 @@ The measured value from (1) becomes the default ping cadence (§4.3). The answer
 to (3) determines whether the `count_tokens` decision in §4.2 holds.
 
 Phase 0 produces no code that ships.
+
+### 2.1 Phase 0 results — gate passed 2026-07-29
+
+Executed. Raw data and method in `spike/measure/results.md`. Gate decision:
+**PROCEED WITH CHANGE.**
+
+| Question | Answer |
+|---|---|
+| Ping-only tolerance | **~295–310s** (20 pings at 15s cadence, then `API Error: Response stalled mid-stream`) |
+| Mid-message replay after silence | Accepted, in order, no duplication |
+| `count_tokens` under stall | Session survives both orderings; client self-retries ~10 attempts |
+| Subscription auth via custom base URL | Probable, **not verified** — see caveat below |
+
+Three consequences carried into the design:
+
+1. **The ~295–310s ceiling is a stated boundary, not a defect.** The 60s
+   train-tunnel target in §17.2 clears it roughly 5×. Outages past ~5 minutes end
+   the local request regardless of the relay; the relay still holds the complete
+   response, but Claude Code has hung up and v0 cannot hand it back.
+2. **Claude Code self-retries**, which makes an honest error strictly better than
+   a plausible success. This is why §4.2's `count_tokens` path returns a `502`
+   with an Anthropic-shaped body rather than `200` with `{}` — a fabricated zero
+   would be trusted; an error gets retried.
+3. **`ping_interval` is demoted from load-bearing knob to config field.** The
+   stall fired *despite* pings at 15s, which suggests the detector tracks content
+   progress rather than bytes. Cadence is therefore unlikely to move the ceiling.
+   The experiment was not run; it is the first thing to try if ~5 minutes ever
+   needs to move.
+
+**Caveat on the auth answer.** The spike forwarded both `authorization` and
+`x-api-key` upstream and logged neither, so nothing in the measurement
+distinguishes subscription OAuth from an API key. Had `ANTHROPIC_API_KEY` been
+set in the measuring shell, the runs would have validated the API-key path while
+being recorded as validating OAuth — a materially different conclusion, since
+§3's whole passthrough decision rests on the latter. All four `ANTHROPIC_*`
+variables are unset in a profile-initialized shell, so OAuth is probable. It
+settles for free at the first real `moshllm local` run: `filter_forwardable`
+extracts the credential and `Credential`'s `Debug` prints the scheme (`Bearer`
+vs `x-api-key`) with the token redacted.
 
 ---
 
@@ -271,6 +310,44 @@ Ping tolerance is not an acceptance test; it is Phase 0, and its measured value
 becomes the §4.3 default.
 
 ---
+
+## 6.1 Discovered during implementation
+
+Decisions the build forced that the original record did not anticipate. Each was
+found by review or by a background security pass, not by the plan.
+
+**Frame cap: 40 MiB.** Matches Anthropic's 32 MB request ceiling plus
+JSON-envelope headroom. The instructive part is the first attempt: 1 MiB, chosen
+to minimise pre-auth exposure. That would have broken any substantial session,
+because `start_request` carries a full request body — and the failure mode is an
+oversized frame closing the socket, which the gateway cannot distinguish from a
+tunnel drop, so it resends from its journal forever. A silent, self-inflicted
+reconnect loop presenting as a flaky network.
+
+**Bounded concurrent handshakes: 4.** Pre-auth memory becomes 4 × 40 MiB rather
+than unbounded. A rejected peer gets HTTP 503 before the upgrade, so it never
+receives a socket or a spawned task.
+
+**Handshake deadline: 10s, whole-phase.** The semaphore above, shipped without a
+deadline, converted an expensive memory attack into a cheap total lockout — four
+silent sockets holding every permit indefinitely, zero bytes sent. This yields a
+general rule now recorded in the plan:
+
+> Any connection-limiting mechanism in this codebase must ship with a deadline on
+> the limited phase.
+
+**Directory mode is the enforcement point for secrets.** SQLite offers no file
+mode option and creates `-wal`/`-shm` sidecars at runtime, so per-file chmod is
+unwinnable. The state directory is `0o700`; the device key is additionally
+created atomically at `0o600` rather than written and then narrowed.
+
+**Latent, deliberately not fixed:** `auth_response.timestamp` is signed but never
+validated against the server clock. Safe today only because nonces are 256-bit
+CSPRNG values, single-use per session, and never reissued — so there is no
+captured signature to replay. Nothing in the code enforces that dependency, and a
+refactor making nonces predictable or reusable would silently reopen replay with
+no test failing. The fix is a timestamp expiry window, which is a design decision
+rather than a transcription change.
 
 ## 7. Open questions still open
 
