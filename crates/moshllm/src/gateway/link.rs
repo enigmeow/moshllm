@@ -20,10 +20,14 @@ pub fn backoff(attempt: u32) -> Duration {
 /// never reaches this type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkOutcome {
-    /// Every `LinkHandle` was dropped -- there is no longer anything to
-    /// serve. The reconnect loop must stop, not treat this as a failure to
-    /// retry: retrying here means reconnecting to the relay roughly every
-    /// 250ms forever with nobody left to use the link.
+    /// Either side of the local wiring is gone -- every `LinkHandle` was
+    /// dropped (nobody left to send outbound frames) or the inbound
+    /// consumer dropped its receiver (nobody left to read inbound frames).
+    /// Either way there is no longer anything to serve. The reconnect loop
+    /// must stop, not treat this as a failure to retry: retrying here means
+    /// reconnecting to the relay -- which bounds concurrent handshakes to 4
+    /// and enforces a 10-second handshake deadline -- roughly every 250ms
+    /// forever, for a link nobody is using.
     Terminal,
     /// The handshake completed and at least one frame flowed in either
     /// direction before the connection closed. A genuine mid-session drop
@@ -179,6 +183,13 @@ async fn connect_once(
     // a session accepted and immediately dropped with nothing exchanged
     // (treat like a failure) -- see `reconnect_decision`. WebSocket-level
     // ping/pong is not application traffic and does not set it.
+    //
+    // Both "nobody left to serve" doors -- the outbound `LinkHandle` being
+    // gone and the inbound consumer's receiver being gone -- are routed
+    // through `pump_exit_outcome`, which gives them the same precedence over
+    // `saw_traffic`: terminal wins even if real traffic already flowed, so
+    // neither door can be misclassified as a retryable close and reset
+    // backoff into a reconnect storm.
     let mut saw_traffic = false;
     loop {
         tokio::select! {
@@ -187,21 +198,20 @@ async fn connect_once(
                     send_frame(&mut sink, &f).await?;
                     saw_traffic = true;
                 }
-                // Every LinkHandle was dropped: nobody is left to serve.
-                // Terminal regardless of saw_traffic -- this is checked
-                // before any traffic-based classification applies.
-                None => return Ok(LinkOutcome::Terminal),
+                None => return Ok(pump_exit_outcome(true, false, saw_traffic)),
             },
             inb = stream.next() => match inb {
                 Some(Ok(Message::Text(t))) => {
                     let frame: Frame = serde_json::from_str(&t)?;
                     saw_traffic = true;
                     if inbound.send(frame).await.is_err() {
-                        return Ok(closed_outcome(saw_traffic));
+                        return Ok(pump_exit_outcome(false, true, saw_traffic));
                     }
                 }
                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_))) | None => return Ok(closed_outcome(saw_traffic)),
+                Some(Ok(Message::Close(_))) | None => {
+                    return Ok(pump_exit_outcome(false, false, saw_traffic));
+                }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(e.into()),
             },
@@ -209,8 +219,22 @@ async fn connect_once(
     }
 }
 
-fn closed_outcome(saw_traffic: bool) -> LinkOutcome {
-    if saw_traffic {
+/// Pure classification of a post-handshake pump-loop exit into a
+/// `LinkOutcome`. `outbound_handle_gone` (every `LinkHandle` dropped) and
+/// `inbound_consumer_gone` (the inbound receiver dropped) both mean nobody
+/// is left to serve and take precedence over `saw_traffic`: either one
+/// yields `Terminal` even if traffic already flowed, so a session that hits
+/// one of these conditions after exchanging frames cannot be misclassified
+/// as a retryable close and reset backoff. Kept separate from the async pump
+/// loop so this precedence rule is unit-testable without a live socket.
+fn pump_exit_outcome(
+    outbound_handle_gone: bool,
+    inbound_consumer_gone: bool,
+    saw_traffic: bool,
+) -> LinkOutcome {
+    if outbound_handle_gone || inbound_consumer_gone {
+        LinkOutcome::Terminal
+    } else if saw_traffic {
         LinkOutcome::ClosedAfterTraffic
     } else {
         LinkOutcome::ClosedWithoutTraffic
@@ -301,5 +325,46 @@ mod tests {
         let (next, keep_going) = reconnect_decision(&Ok(LinkOutcome::Terminal), 0);
         assert_eq!(next, 0);
         assert!(!keep_going);
+    }
+
+    #[test]
+    fn outbound_handle_gone_is_terminal_regardless_of_traffic() {
+        assert_eq!(pump_exit_outcome(true, false, false), LinkOutcome::Terminal);
+        assert_eq!(pump_exit_outcome(true, false, true), LinkOutcome::Terminal);
+    }
+
+    #[test]
+    fn inbound_consumer_gone_before_any_traffic_is_terminal() {
+        // The mitigated half of the symmetric case: no frames had flowed
+        // yet, so without the terminal fix this would already fall through
+        // to ClosedWithoutTraffic (still a retry, just correctly backed
+        // off). Confirm it is Terminal instead -- no retry at all.
+        assert_eq!(pump_exit_outcome(false, true, false), LinkOutcome::Terminal);
+    }
+
+    #[test]
+    fn inbound_consumer_gone_after_traffic_is_terminal_not_a_reset() {
+        // The unmitigated half of the symmetric case, and the more likely
+        // ordering in practice: the consumer exists to receive frames, so
+        // by the time its receiver is dropped, traffic has usually already
+        // flowed. Without this fix saw_traffic=true would route to
+        // ClosedAfterTraffic, resetting `attempt` to 0 and reproducing
+        // Finding 1's reconnect-every-250ms storm through this second door.
+        assert_eq!(pump_exit_outcome(false, true, true), LinkOutcome::Terminal);
+    }
+
+    #[test]
+    fn neither_gone_falls_back_to_traffic_based_classification() {
+        assert_eq!(pump_exit_outcome(false, false, true), LinkOutcome::ClosedAfterTraffic);
+        assert_eq!(pump_exit_outcome(false, false, false), LinkOutcome::ClosedWithoutTraffic);
+    }
+
+    #[test]
+    fn both_gone_at_once_is_still_terminal() {
+        // Not reachable through the current select! (each arm's None/error
+        // is mutually exclusive per iteration), but the classification
+        // function itself should not have an undefined or surprising answer
+        // if it were ever called with both conditions true.
+        assert_eq!(pump_exit_outcome(true, true, true), LinkOutcome::Terminal);
     }
 }
