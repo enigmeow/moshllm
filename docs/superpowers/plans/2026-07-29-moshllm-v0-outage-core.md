@@ -5550,6 +5550,33 @@ the `lib.rs` added in Task 15, which Task 18 depends on.
 **One ordering note for the implementer:** Task 15 introduces the `lib.rs` target
 that Tasks 16–18 require. Do not reorder Task 15 after them.
 
+## Added Requirement from Task 12's Re-Review — belongs to Task 14
+
+**The gateway must discard an event whose `server_seq` is at or below
+`last_emitted_server_seq` for that request.**
+
+Found during Task 12's re-review as a pre-existing defect, not introduced there.
+On reconnect the relay replays from the log in response to `resume_request`,
+while the upstream task for that same `request_id` may still be forwarding live
+events. The two streams can interleave, so the gateway can receive the same
+`server_seq` twice. It currently has no dedup — it emits whatever arrives and
+advances its cursor — so a duplicate would be written into Claude Code's SSE
+stream as duplicated content.
+
+§17.4 requires replay with "no gaps or duplicates", so this is a correctness
+defect in the project's central feature.
+
+Fix it at the consumer rather than coordinating relay-side: in the gateway's
+inbound `ServerEvent` handler, drop any event with
+`server_seq <= last_emitted_server_seq` and do not advance the cursor. Idempotent
+application is simpler than making the relay serialise replay against live
+forwarding, and it also defends against any other duplicate source.
+
+Note this is the mirror of the gap-detection note above: gaps and duplicates are
+the two ways a replayed stream can diverge, and the gateway is the right place to
+notice both because it is the only component that knows what it has already
+emitted.
+
 ## Added Requirement from Task 12's Review
 
 **Gateway-side sequence-gap detection.** The relay persists every event before
