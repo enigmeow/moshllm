@@ -1,0 +1,44 @@
+mod config;
+mod headers;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "moshllm", about = "Resumable proxy for Claude over unstable networks")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the local gateway Claude Code connects to.
+    Local,
+    /// Run the cloud relay that holds the Anthropic connection.
+    Relay,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "moshllm=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let cfg = config::Config::from_env()?;
+    cfg.ensure_state_dir()?;
+
+    match cli.command {
+        Command::Local => {
+            tracing::info!(bind = %cfg.gateway_bind, "gateway not yet implemented");
+            Ok(())
+        }
+        Command::Relay => {
+            tracing::info!(bind = %cfg.relay_bind, "relay not yet implemented");
+            Ok(())
+        }
+    }
+}
