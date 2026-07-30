@@ -316,13 +316,15 @@ impl Harness {
         let (anthropic, anthropic_url) = StubAnthropic::start().await;
         std::env::set_var("MOSHLLM_ANTHROPIC_BASE", &anthropic_url);
 
-        let mut cfg = Config::default();
-        cfg.journal_path = dir.join("gateway.db");
-        cfg.eventlog_path = dir.join("relay.db");
-        cfg.device_key_path = dir.join("device.ed25519");
-        cfg.ping_interval = std::time::Duration::from_millis(200);
-        cfg.gateway_bind = "127.0.0.1:0".parse().unwrap();
-        cfg.relay_bind = "127.0.0.1:0".parse().unwrap();
+        let mut cfg = Config {
+            journal_path: dir.join("gateway.db"),
+            eventlog_path: dir.join("relay.db"),
+            device_key_path: dir.join("device.ed25519"),
+            ping_interval: std::time::Duration::from_millis(200),
+            gateway_bind: "127.0.0.1:0".parse().unwrap(),
+            relay_bind: "127.0.0.1:0".parse().unwrap(),
+            ..Config::default()
+        };
 
         let key = Arc::new(
             moshllm::auth::device::DeviceKey::load_or_create(&cfg.device_key_path).unwrap(),
