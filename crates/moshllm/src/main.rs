@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Relay => {
             let log = std::sync::Arc::new(relay::eventlog::EventLog::open(&cfg.eventlog_path).await?);
             let devices = std::sync::Arc::new(relay::devices::DeviceRegistry::from_env()?);
+            relay::retention::spawn(log.clone(), cfg.retention);
             relay::ws::serve(cfg, log, devices).await
         }
     }

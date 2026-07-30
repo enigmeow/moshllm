@@ -41,15 +41,26 @@ pub async fn serve(
     log: Arc<EventLog>,
     devices: Arc<DeviceRegistry>,
 ) -> anyhow::Result<()> {
-    let bind = cfg.relay_bind;
+    let listener = tokio::net::TcpListener::bind(cfg.relay_bind).await?;
+    serve_on(listener, cfg, log, devices).await
+}
+
+/// Same as `serve`, but on a listener the caller already bound. Lets tests bind
+/// port 0 and learn the real address before the server starts, without
+/// changing anything about how a request is handled once it arrives.
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    cfg: Config,
+    log: Arc<EventLog>,
+    devices: Arc<DeviceRegistry>,
+) -> anyhow::Result<()> {
     let handshake_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let state = RelayState { cfg, log, devices, handshake_limiter };
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/link", get(upgrade))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(%bind, "relay listening");
+    tracing::info!(addr = ?listener.local_addr(), "relay listening");
     axum::serve(listener, app).await?;
     Ok(())
 }

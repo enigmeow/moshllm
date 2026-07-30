@@ -23,14 +23,23 @@ pub struct GatewayState {
 }
 
 pub async fn serve(state: GatewayState) -> anyhow::Result<()> {
-    let bind = state.cfg.gateway_bind;
+    let listener = tokio::net::TcpListener::bind(state.cfg.gateway_bind).await?;
+    serve_on(listener, state).await
+}
+
+/// Same as `serve`, but on a listener the caller already bound. Lets tests bind
+/// port 0 and learn the real address before the server starts, without
+/// changing anything about how a request is handled once it arrives.
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    state: GatewayState,
+) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(%bind, "gateway listening");
+    tracing::info!(addr = ?listener.local_addr(), "gateway listening");
     axum::serve(listener, app).await?;
     Ok(())
 }
