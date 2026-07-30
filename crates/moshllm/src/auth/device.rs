@@ -23,7 +23,7 @@ impl DeviceKey {
 
         let signing = SigningKey::generate(&mut rand::rngs::OsRng);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::config::secure_new_dir(parent)?;
         }
         write_key_file(path, &signing.to_bytes())?;
         tracing::info!(path = %path.display(), "generated new device key");
@@ -125,6 +125,23 @@ mod tests {
         DeviceKey::load_or_create(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "device key must not be group- or world-readable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creates_missing_parent_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        // `tempdir()` only creates the top-level temp dir, so `nested` does
+        // not exist yet — this exercises load_or_create's own parent-dir
+        // creation path, not `Config::ensure_state_dir`.
+        let parent = tempdir().join("nested");
+        let path = parent.join("device.ed25519");
+        DeviceKey::load_or_create(&path).unwrap();
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "auto-created parent directory must not be group- or world-accessible"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use anyhow::Context;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -88,14 +88,16 @@ impl Config {
     pub fn ensure_state_dir(&self) -> anyhow::Result<()> {
         if let Some(parent) = self.journal_path.parent() {
             let already_existed = parent.exists();
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating state dir {}", parent.display()))?;
+            secure_new_dir(parent)?;
 
-            // We just created it, or it's the app-managed default (~/.moshllm,
-            // not an operator-supplied MOSHLLM_STATE_DIR override) -> safe to
-            // own the mode. An override that already existed is left alone.
+            // secure_new_dir only chmods directories it just created. If
+            // this is the app-managed default path (no operator-supplied
+            // MOSHLLM_STATE_DIR override) and it already existed from a
+            // previous run, correct it too — we exclusively own that
+            // path's semantics. An override that already existed is left
+            // alone, since we do not own what else might depend on its mode.
             #[cfg(unix)]
-            if !already_existed || std::env::var_os("MOSHLLM_STATE_DIR").is_none() {
+            if already_existed && std::env::var_os("MOSHLLM_STATE_DIR").is_none() {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
                     .with_context(|| format!("restricting permissions on {}", parent.display()))?;
@@ -103,6 +105,31 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Create `path` if absent, and if we created it, restrict it to owner-only.
+///
+/// Directory mode is the enforcement point for everything inside: SQLite gives
+/// no mode option and creates -wal/-shm sidecars at runtime, so per-file chmod
+/// is unwinnable. Only chmods directories we just created — never one that
+/// already existed, whose semantics we do not own. Callers that also want an
+/// already-existing default path corrected (e.g. `ensure_state_dir`'s
+/// `MOSHLLM_STATE_DIR` handling) do that themselves on top of this.
+pub(crate) fn secure_new_dir(path: &Path) -> anyhow::Result<()> {
+    let already_existed = path.exists();
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("creating directory {}", path.display()))?;
+
+    #[cfg(unix)]
+    if !already_existed {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting permissions on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = already_existed;
+
+    Ok(())
 }
 
 #[cfg(test)]
