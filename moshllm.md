@@ -38,6 +38,8 @@ Examples:
 
 Without `moshllm`, an in-flight request may fail, partial output may be lost, and Claude Code may need to retry from a state it cannot fully reconstruct.
 
+The alternative this project has to beat: `mosh` into a cloud host and run Claude Code there. That takes zero code and already survives tunnels. `moshllm` exists because Claude Code stays on the laptop instead — so tools run against the *local* filesystem, while the model connection survives independently of local connectivity. Without this stated, the architecture reads as unmotivated complexity.
+
 ## 3. Goals
 
 - Make Claude Code talk to a local Anthropic-compatible gateway.
@@ -51,6 +53,7 @@ Without `moshllm`, an in-flight request may fail, partial output may be lost, an
 - Preserve Claude Code compatibility by implementing the Anthropic Messages API shape it expects.
 - Provide an optional explorer mode that records and displays message traffic in both directions.
 - Start with Claude only.
+- Support claude.ai subscription/OAuth passthrough in v0.
 
 ## 4. Non-goals
 
@@ -58,7 +61,6 @@ Without `moshllm`, an in-flight request may fail, partial output may be lost, an
 - Do not implement raw UDP reliability in v0.
 - Do not make Anthropic itself resumable if the cloud relay loses its connection to Anthropic.
 - Do not make local filesystem tools run while the laptop is fully offline.
-- Do not support claude.ai subscription/OAuth passthrough in v0.
 - Do not add model routing, provider fallback, prompt caching, or cost controls unless needed for outage survival.
 - Do not sign every protocol frame in v0 unless a concrete threat model requires it.
 - Do not require one local/cloud connection per Claude session.
@@ -88,11 +90,14 @@ Important Claude Code headers to preserve:
 
 - `anthropic-version`
 - `anthropic-beta`
+- `Authorization`
 - `X-Claude-Code-Session-Id`
 - `X-Claude-Code-Agent-Id`
 - `X-Claude-Code-Parent-Agent-Id`
 
 The local gateway should use a strict header allowlist. It should not blindly forward all local headers to the cloud relay or Anthropic.
+
+`anthropic-beta` values are forwarded **intact**. Claude Code's `oauth-2025-04-20` flag rides in that header; dropping it turns a valid subscription token into a 401.
 
 ## 6. Architecture
 
@@ -128,7 +133,7 @@ The cloud relay is the stable internet host. It is responsible for:
 - handling many concurrent upstream Anthropic requests per authenticated local gateway
 - enforcing account/device concurrency limits without corrupting active streams
 
-The cloud relay holds the real Anthropic API key in v0.
+The cloud relay holds no standing Anthropic credential. Each request carries its own credential from Claude Code, attached to the upstream call and then discarded. See §14.3.
 
 ### 6.3 Anthropic upstream
 
@@ -170,7 +175,7 @@ request_id -> authenticated client/device id
 request_id -> terminal status
 ```
 
-On reconnect, the local gateway resumes all still-active request streams. It may send one `resume_request` frame per request or a batched `resume_all` frame.
+On reconnect, the local gateway resumes all still-active request streams. It sends one `resume_request` frame per request (see §8.6 — a batched `resume_all` frame is reserved but not implemented in v0).
 
 Backpressure rule:
 
@@ -259,6 +264,20 @@ The cloud relay should:
 - retain the event log for debugging/replay
 
 If the local gateway is offline when Claude Code cancels, it records the cancellation locally and sends it after reconnect. The cloud relay may already have completed the upstream request by then.
+
+If Claude Code cancels a request that was queued during an outage and never reached the relay (see §7.5), the cancellation is purely local: drop it from the journal and never send `start_request`. Routing it through the relay would open, and pay for, an upstream request the user already abandoned.
+
+### 7.5 Request accepted during an outage
+
+Chosen behavior: accept and hold open. A new `/v1/messages` arriving while the tunnel is down is admitted rather than rejected, so the local half of the agentic loop keeps making progress.
+
+1. Claude Code POSTs `/v1/messages`; the tunnel is down.
+2. The gateway assigns `request_id`, computes `body_hash`, and journals the request body and allowlisted headers. The credential is held in memory only (see §14.3).
+3. The gateway returns `200` plus SSE response headers immediately and begins the ping cadence. Tool results are already in the request body — the local half of the agentic loop is done and needs nothing from the network.
+4. On reconnect the gateway sends `start_request` with the journaled body and the in-memory credential, then proceeds per §7.1.
+5. If the relay answers with a `401`, the gateway translates it into an in-stream Anthropic-compatible error and closes the response. Claude Code refreshes its token and retries with a new `request_id`.
+
+Accepted cost: the gateway commits to a `200` before knowing the upstream will succeed. This is what makes the in-stream-error rule in §11 mandatory rather than advisory.
 
 ## 8. Wireline and local/cloud protocol
 
@@ -433,9 +452,15 @@ Sent by local gateway for a new Anthropic request.
     "model": "claude-...",
     "stream": true,
     "messages": []
+  },
+  "upstream_credential": {
+    "scheme": "Bearer",
+    "token": "..."
   }
 }
 ```
+
+`upstream_credential` is an explicit named field, not an entry in the `headers` map, so "never persist this" is a structural property of one field rather than a string match repeated in several places. It is excluded from `body_hash`, never journaled, and never logged. See §14.3.
 
 #### `request_ack`
 
@@ -493,6 +518,8 @@ Sent by local gateway after reconnect for one active request.
 ```
 
 #### `resume_all`
+
+**Reserved, not implemented in v0.** `resume_request` (above) is sent once per active request on reconnect instead. Shipping `resume_all` alongside `resume_request` would mean two reconnect code paths, and reconnect is where a bug corrupts a stream. The definition is kept here so the frame type stays reserved in the protocol.
 
 Sent by local gateway after reconnect when many requests were active.
 
@@ -591,8 +618,8 @@ SQLite is sufficient for v0.
 
 The cloud relay persists:
 
-- user/account id
-- local client id
+- local client id (the authenticated device; there is no account model in
+  single-tenant v0)
 - Claude Code session id
 - Claude Code agent id and parent agent id
 - request id
@@ -606,18 +633,26 @@ The cloud relay persists:
 
 The event log is the source of truth for replay.
 
+SQLite, not Postgres. v0 is single-tenant and self-hosted: one relay, owned by the operator, serving that operator's own devices. There is no production to scale to, so a second database engine buys nothing. One process and one file means no database to operate on the relay host.
+
+Credential material is redacted at write time, not display time. The event log is the durable replay source, not a debug view — a token that reaches disk in any form is a token at rest, regardless of what a later display layer chooses to show. The local journal (§9.1) follows the same rule.
+
 ### 9.3 Retention
 
 Default retention should be short because prompts and outputs may contain sensitive source code.
 
-Suggested defaults:
+Defaults:
 
-- active requests: until complete plus 24 hours
-- completed request event logs: 24 hours
+- active requests: retain the event log until terminal status
+- completed, canceled, and failed request event logs: purge 1 hour after reaching that status
 - debug logs: redact request bodies by default
 - configurable local and cloud retention
 
+The previous 24-hour default served the explorer's debugging use case (§10), which is deferred. Replay needs the log only until a request completes; these logs contain prompts and source code residing on a remote host, so the shorter default is the safer one. Raise it via config when debugging reconnect behavior.
+
 ## 10. Explorer and traffic capture
+
+**Deferred to its own later spec.** The explorer shares only the SQLite journal with the outage-survival core and carries none of the protocol risk, but it accounts for roughly 40% of this document. It is not in v0: not in the MVP requirements (§16), not in the v0 acceptance tests (§17.7-§17.10, also deferred). The content below is kept as-is, unmodified, so a reader of the prior version of this document can see what was descoped and why.
 
 The local process should optionally provide a Wireshark-like explorer for seeing what is being said in both directions.
 
@@ -838,6 +873,8 @@ Rules:
 - Do not invent custom SSE events unless Claude Code tolerance has been tested.
 - If a request fails, translate the failure into the closest Anthropic-compatible stream error.
 
+The last rule is mandatory, not advisory: once response headers are sent, every subsequent failure must be expressed as an in-stream Anthropic-compatible error event, never an HTTP status. §7.5 commits to a `200` before the upstream is known to succeed, which makes an HTTP-status failure after that point impossible to deliver correctly — Claude Code has already accepted the response as a stream.
+
 During a local/cloud outage, the local gateway can emit:
 
 ```text
@@ -847,6 +884,8 @@ data: {"type":"ping"}
 ```
 
 This keeps the local Claude Code stream active without pretending the model produced content.
+
+Ping cadence is 15 seconds by default, configurable. See §20 for the measured ceiling this cadence sustains.
 
 ## 12. Tool-call behavior
 
@@ -906,6 +945,12 @@ The cloud relay must persist request metadata before opening Anthropic. This avo
 
 If the relay crashes after opening Anthropic but before recording any event, v0 may not be able to prove whether the upstream request is still active. This should be treated as an implementation risk to minimize with careful ordering and durable state.
 
+### 13.6 Expired credential on a queued request
+
+A request queued during a long outage (§7.5) may carry a credential that expires before the gateway reconnects. The relay's upstream call then gets a `401` from Anthropic, which the relay reports to the gateway. The gateway translates this into an in-stream `authentication_error`, per the mandatory rule in §11 — never an HTTP status, since response headers were already sent when the request was accepted. Claude Code refreshes its token and retries with a new `request_id`.
+
+The gateway must not attempt token refresh itself. Claude Code owns the OAuth flow; the gateway's only correct response to a `401` is to surface it and get out of the way.
+
 ## 14. Security
 
 ### 14.1 Local binding
@@ -928,17 +973,17 @@ Bearer tokens are acceptable for development but should not be the primary produ
 
 ### 14.3 Upstream Anthropic credentials
 
-In v0, the cloud relay stores the Anthropic API key. The local gateway should not require the user's Anthropic key.
+The relay holds no Anthropic credential. The credential arrives per request: it travels inside the encrypted local/cloud tunnel in `start_request` (§8.6, `upstream_credential`), is attached to the upstream call, and is discarded. This supports subscription (Pro/Max) OAuth and API keys through one path, because both are just per-request headers rather than relay-held state.
 
-Benefits:
+Two consequences of this shape, both silent-failure hazards if missed:
 
-- provider key stays off the laptop
-- cloud relay can enforce usage limits
-- cloud relay can dedupe requests before spending money
+- **The credential must not contribute to `body_hash`.** §7.3 makes `start_request` idempotent on `request_id` + `body_hash` and rejects a hash mismatch as a conflict. If the credential were part of the hash, a token refresh between the original attempt and a retry would produce a spurious conflict on a request that is byte-identical in every way that matters. `body_hash` covers the request body only.
+- **The credential lives in process memory only, keyed by `request_id`.** Never written to disk in any form. This falls out of §13.4 rather than fighting it: if the gateway process dies, Claude Code's localhost connection breaks and any queued request is already dead. There is nothing worth persisting, so there is no encrypted-credential-at-rest problem to solve.
 
-Tradeoff:
+Two operator-visible properties follow from this design and should be documented rather than discovered mid-outage:
 
-- cloud relay becomes trusted infrastructure with access to prompts and outputs
+- **TLS terminates at the relay.** The relay decrypts and opens a fresh connection to Anthropic, so the credential exists in memory on a host that is not the laptop. Compromising the relay host means compromising the credential.
+- **Anthropic observes the relay's IP**, not the client's. A subscription credential whose requests originate from a datacenter address may be subject to anti-abuse heuristics that a laptop's residential or corporate IP would not trigger.
 
 ### 14.4 Data handling
 
@@ -985,6 +1030,10 @@ Requirements:
 - support device revocation on the relay
 - show the device id/fingerprint in diagnostics
 
+The key is created with `0o600` atomically — `OpenOptions` with `create_new` plus `mode`, not written and then `chmod`'d afterward, which would leave a window where the file exists at the default mode.
+
+The state directory itself is created `0o700`, and directory mode, not per-file chmod, is the enforcement point for everything inside it. SQLite offers no mode option and creates `-wal`/`-shm` sidecars at runtime that a per-file chmod pass would not know to catch; a `0o700` directory covers the local journal, the cloud event log, and the device key regardless of their own individual modes.
+
 ## 15. Implementation stack
 
 The preferred implementation language is Rust.
@@ -997,7 +1046,7 @@ Suggested crates and components:
 - `reqwest` for Anthropic upstream HTTP/SSE
 - `serde` / `serde_json` for protocol frame encoding
 - `sqlx` with SQLite for local journal
-- Postgres for production cloud relay persistence; SQLite is acceptable for early single-node prototypes
+- SQLite for cloud relay persistence too (see §9.2) — v0 is single-tenant self-hosted and has no production to scale to
 - `ed25519-dalek` for device challenge signatures
 - `rustls` stack for TLS where application-managed TLS is needed
 - `tracing` for structured operational logs
@@ -1034,11 +1083,10 @@ The explorer may run inside `moshllm local --explorer` or as a separate subcomma
 - Cloud relay replays missed events by sequence number.
 - Duplicate `start_request` with same `request_id` does not create a duplicate Anthropic request.
 - Local gateway can capture at least `metadata` traffic into SQLite.
-- Explorer can show active/completed requests and sequence/replay timelines.
-- Explorer presents Claude sessions as tabs.
-- Explorer provides a message/event list, decoded detail tree, raw payload pane, and basic filters.
-- Explorer includes decoders for local/cloud frames and Anthropic SSE events.
 - v0 is tested with at least 20 concurrent streaming requests from one local gateway.
+- WebSocket inbound frame cap of 40 MiB (see §21).
+- Bounded concurrent handshakes at the relay, so pre-auth memory is bounded (see §21).
+- Handshake deadline covering the whole pre-auth phase (see §21).
 
 ### 16.2 MVP exclusions
 
@@ -1047,11 +1095,9 @@ The explorer may run inside `moshllm local --explorer` or as a separate subcomma
 - `/v1/messages/count_tokens` can be pass-through without resumability.
 - Cloud relay crash recovery can be limited.
 - Raw UDP/QUIC can wait.
-- Subscription/OAuth passthrough can wait.
 - Per-frame signatures can wait.
-- Full payload explorer mode can be development-only initially.
 - Horizontal cloud relay scaling can wait, as long as a single relay process supports many concurrent requests.
-- Advanced filter language, saved views, and export formats can wait.
+- Explorer is deferred entirely (see §10), not merely development-only.
 
 ## 17. Acceptance tests
 
@@ -1103,6 +1149,10 @@ then the relay sends a challenge,
 and the local gateway signs it,
 and the relay accepts the session only if the signature verifies.
 
+### 17.7-17.10 Deferred with the explorer
+
+Tests 17.7 through 17.10 below are deferred along with §10 (Explorer and traffic capture). They are not part of v0's acceptance criteria. Kept as-is for when the explorer spec picks them back up.
+
 ### 17.7 Explorer metadata mode
 
 Given explorer mode is enabled with `metadata` capture,
@@ -1150,19 +1200,53 @@ when one local Claude Code response reader becomes slow or blocked,
 then unrelated request streams continue to receive events,
 and the blocked stream's received events are preserved in the local journal or bounded per-request queue.
 
+### 17.13 Offline request acceptance
+
+Given the local/cloud link is down,
+when Claude Code sends a new `/v1/messages` request,
+then the local gateway returns `200` and valid SSE response headers immediately,
+and the request is transmitted to the relay on reconnect,
+and the response completes normally.
+
+### 17.14 Expired credential on a queued request
+
+Given a request was queued during an outage long enough for its credential to expire,
+when the gateway sends `start_request` on reconnect and the relay's upstream call receives a `401`,
+then the gateway surfaces an in-stream Anthropic-compatible `authentication_error`, never an HTTP status,
+and Claude Code recovers by refreshing its token and retrying with a new `request_id`.
+
+### 17.15 Local-only cancel of a never-sent request
+
+Given a request was queued during an outage and never reached the relay,
+when Claude Code cancels it,
+then the local gateway drops it from the journal without sending `start_request`,
+and zero upstream spend results.
+
+### 17.16 Credential never at rest
+
+Given a complete run of `moshllm` covering at least one request,
+when the raw SQLite files for the local journal and the cloud event log are inspected directly (e.g. with `grep` or `strings`, not through any display/redaction layer),
+then no credential material appears in either file.
+
 ## 18. Open questions
 
-- How long will Claude Code tolerate a local SSE stream that emits only Anthropic `ping` events?
+### 18.1 Resolved
+
+- **How long will Claude Code tolerate a local SSE stream that emits only Anthropic `ping` events?** Measured ~295-310s (~5 minutes) at a 15s ping cadence. See §20.
+- **Is the relay single-tenant or multi-tenant?** Single-tenant, self-hosted. One relay, owned by the operator, serving that operator's own devices.
+- **Can the relay safely support user-provided Anthropic API keys without storing them long term?** Yes — per-request, never persisted at all. See §14.3.
+- **Should the local gateway use one WebSocket for all active requests or a small pool of WebSockets under heavy load?** One. Many `request_id`s multiplexed over a single connection. A pool is an optimization for unmeasured load.
+- **What should the default per-device concurrency limit be?** Not applicable under single-tenant deployment — there is no account to protect. 20 concurrent streams (§16.1's test target) is the working figure; a hard cap can wait until measurement shows one is needed.
+- **Should event logs store full request bodies by default?** Yes, with 1-hour retention after terminal status (§9.3).
+- **Should the local explorer UI be read-only by default, or should it also offer request replay/cancel controls?** Deferred along with the explorer itself (§10).
+
+### 18.2 Still open
+
 - Does Claude Code require any additional endpoints beyond `/v1/messages`, `/v1/messages/count_tokens`, and optional `/v1/models` during normal interactive use?
 - Which Claude Code headers are required for full feature compatibility versus only cost/session attribution?
 - Should local/cloud graduate from WebSocket to QUIC or WebTransport after v0?
-- Should event logs store full request bodies by default, or should users explicitly opt into replay durability for sensitive projects?
-- Can the relay safely support user-provided Anthropic API keys without storing them long term?
 - What is the right behavior when the user interrupts during a local/cloud outage?
-- Should the local explorer UI be read-only by default, or should it also offer request replay/cancel controls?
 - Should the cloud relay support tamper-evident hash-chain logs for audit/debug mode?
-- What should the default per-device concurrency limit be?
-- Should the local gateway use one WebSocket for all active requests or a small pool of WebSockets under heavy load?
 
 ## 19. References
 
@@ -1171,3 +1255,27 @@ and the blocked stream's received events are preserved in the local journal or b
 - Claude Code LLM gateway docs: https://code.claude.com/docs/en/llm-gateway
 - Claude Code environment variables: https://code.claude.com/docs/en/env-vars
 - Anthropic streaming Messages API: https://platform.claude.com/docs/en/build-with-claude/streaming
+
+## 20. Measured behavior (Phase 0)
+
+Several constants in this document — the ping cadence in §11, the ~5-minute outage horizon implied by §7.5's accepted cost — derive from measurement against a real Claude Code rather than from guesswork. This section records what Phase 0 actually measured.
+
+**Ping-only tolerance: ~295-310s (~5 minutes).** Measured from 20 consecutive `ping` events at 15s cadence before Claude Code aborted with `API Error: Response stalled mid-stream. The response above may be incomplete.` Pings do sustain the stream — the ceiling is minutes, not seconds — but outages past ~5 minutes end the local request regardless of what the relay does. The relay still holds the complete response in its event log; the client has simply hung up.
+
+**Mid-message replay after silence: accepted.** A stream that goes silent and later resumes mid-message, delivering the backlog in order, is accepted by Claude Code with no duplication and no reordering.
+
+**`count_tokens` under stall: session survives, either ordering.** Whether the stall starts before or after the triggering turn, Claude Code recovers without user-visible failure in most cases, and self-retries on its own (~10 attempts observed) when it does see a failure. This is why a stalled or failed `count_tokens` is queued rather than special-cased: an honest error is preferable to a plausible-looking success, because the client can classify and retry an error, but would trust a fabricated value.
+
+**Subscription auth through a custom base URL: probable, not verified.** The measuring harness forwarded both the `authorization` and `x-api-key` headers upstream and logged neither, so the recorded runs cannot distinguish subscription OAuth from an API key — both paths would have produced the same observed success. It is probable that subscription auth was what ran, since no API-key environment variables were set in the measuring shell, but this is inference, not confirmation. It settles without new code at the first real end-to-end run through `moshllm local`, where the credential's scheme (`Bearer` vs `x-api-key`) is safe to log even with the token redacted.
+
+## 21. Security decisions
+
+Three findings the build surfaced, none anticipated at design time.
+
+**40 MiB inbound frame cap.** Matches Anthropic's 32 MB request ceiling plus JSON-envelope headroom for `start_request`. Sizing the cap to typical handshake frames instead is self-defeating: an oversized frame closes the socket, and the gateway cannot distinguish that from a tunnel drop — it reconnects and resends the same frame from its journal forever.
+
+**Bounded concurrent handshakes.** A semaphore of 4 concurrent in-flight handshakes bounds pre-auth memory at 4 x 40 MiB rather than unbounded. A peer rejected by the bound gets HTTP 503 before the WebSocket upgrade completes — no socket, no task, no held frame buffer.
+
+**Handshake deadline.** A 10-second deadline covers the whole pre-auth phase. This is the general rule the build taught: any connection-limiting mechanism in this codebase must ship with a deadline on the limited phase. A bound without a deadline converts an expensive memory attack into a cheap lockout — peers that connect and then send nothing hold their permit forever, and enough of them exhaust the pool until the relay refuses every connection, with nothing failing loudly enough to notice.
+
+**Deployment requirement.** The relay expects a TLS-terminating reverse proxy in front of it. Connection-rate limiting belongs there, not in the relay itself — the handshake bound above protects the relay's own memory, but it is not a substitute for rate-limiting at the edge.
