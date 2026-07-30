@@ -145,6 +145,13 @@ fn ping_wrapped(
                         break true;
                     }
                 }
+                // Fires the moment axum drops `out_rx` — i.e. the instant Claude
+                // Code closes the connection — without waiting for a chunk or a
+                // down-link ping to expose it via a failed `send`. This is the
+                // primary detection path; the two `send`-triggered breaks above
+                // remain as a fallback that costs nothing and covers whatever
+                // this misses.
+                _ = tx.closed() => break true,
             }
         };
 
@@ -400,5 +407,92 @@ mod stream_registration_tests {
         let _ = handle.await;
 
         assert!(!streams.is_active(&req), "cancellation must still run the guard's Drop");
+    }
+}
+
+#[cfg(test)]
+mod ping_wrapped_tests {
+    use super::*;
+    use crate::auth::device::DeviceKey;
+
+    fn id(s: &str) -> RequestId {
+        RequestId::from_string(s.into())
+    }
+
+    /// A `LinkHandle` whose reconnect loop can never succeed (port 1 refuses
+    /// immediately on loopback), so `is_connected()` stays false for the life
+    /// of the test. Its state is irrelevant to what this test checks — the
+    /// sample request is never-sent, so `ping_wrapped` takes the `forget`
+    /// branch regardless of link status. It exists only because `ping_wrapped`
+    /// needs a real `LinkHandle` value; there is no lighter constructor.
+    fn doomed_link() -> LinkHandle {
+        let tmp = std::env::temp_dir()
+            .join(format!("moshllm-ping-wrapped-test-{}", RequestId::new()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = Config { relay_url: "ws://127.0.0.1:1/link".into(), ..Config::default() };
+        let key = Arc::new(DeviceKey::load_or_create(&tmp.join("device.ed25519")).unwrap());
+        let (inbound_tx, _inbound_rx) = tokio::sync::mpsc::channel(8);
+        let (connected_tx, _connected_rx) = tokio::sync::watch::channel(false);
+        LinkHandle::spawn(cfg, key, inbound_tx, connected_tx)
+    }
+
+    /// Proves detection does not depend on ever attempting a `send`: the ping
+    /// interval is set far longer than the test, and the request is never
+    /// sent upstream so no chunk ever arrives from the relay either. The only
+    /// way `ping_wrapped` can notice the client left is the `tx.closed()` arm
+    /// added to its `select!`.
+    #[tokio::test]
+    async fn a_disconnect_with_no_traffic_at_all_is_still_detected() {
+        let streams = StreamRouter::new();
+        let req = id("req_disc");
+        let rx = streams.register(req.clone(), None, 8);
+
+        let journal = Arc::new(Journal::open_memory().await.unwrap());
+        journal
+            .record_request(&JournaledRequest {
+                request_id: req.clone(),
+                session_id: None,
+                agent_id: None,
+                parent_agent_id: None,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                headers: vec![],
+                body: "{}".into(),
+                body_hash: "sha256:a".into(),
+                last_emitted_server_seq: 0,
+                sent_upstream: false,
+            })
+            .await
+            .unwrap();
+
+        let stream = ping_wrapped(
+            rx,
+            Duration::from_secs(60),
+            doomed_link(),
+            journal.clone(),
+            streams.clone(),
+            req.clone(),
+        );
+
+        // Nothing ever polls this stream, exactly like axum dropping the
+        // response body the instant Claude Code closes the connection —
+        // before a single chunk or ping was ever due.
+        drop(stream);
+
+        let detected = tokio::time::timeout(Duration::from_secs(2), async {
+            while streams.is_active(&req) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            detected.is_ok(),
+            "disconnect must be detected via tx.closed(), with no send ever attempted"
+        );
+        assert!(
+            journal.load_active().await.unwrap().is_empty(),
+            "a never-sent request must be forgotten once disconnect is detected"
+        );
     }
 }
