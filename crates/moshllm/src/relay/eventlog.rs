@@ -380,4 +380,48 @@ mod tests {
         assert_eq!(l.purge_expired(Duration::ZERO).await.unwrap(), 1);
         assert!(l.events_after(&id, 0).await.unwrap().is_empty());
     }
+
+    // The two tests above only ever call `purge_expired(Duration::ZERO)`, which
+    // exercises `terminal_at IS NOT NULL` but never the `-%d seconds` retention
+    // offset itself (a `Duration::ZERO` window can't distinguish `-%d` from
+    // `+%d` or from the offset being dropped entirely). These two tests pin the
+    // sign with a nonzero retention window.
+
+    #[tokio::test]
+    async fn purge_keeps_recent_terminal_requests_within_retention_window() {
+        let l = log().await;
+        let id = RequestId::from_string("req_1".into());
+        l.create_request(&id, "sha256:a", &headers(), "{}", "c").await.unwrap();
+        let seq = l.append_event(&id, "e", &serde_json::json!({})).await.unwrap();
+        l.mark_terminal(&id, TerminalStatus::Completed, seq, Some("msg_x"))
+            .await
+            .unwrap();
+        // terminal_at is "now"; a 1-hour retention window has not elapsed yet.
+        assert_eq!(l.purge_expired(Duration::from_secs(3600)).await.unwrap(), 0);
+        assert_eq!(l.events_after(&id, 0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn purge_removes_terminal_requests_older_than_retention_window() {
+        let l = log().await;
+        let id = RequestId::from_string("req_1".into());
+        l.create_request(&id, "sha256:a", &headers(), "{}", "c").await.unwrap();
+        let seq = l.append_event(&id, "e", &serde_json::json!({})).await.unwrap();
+        l.mark_terminal(&id, TerminalStatus::Completed, seq, Some("msg_x"))
+            .await
+            .unwrap();
+        // Backdate terminal_at to 2 hours ago so it falls outside a 1-hour
+        // retention window. This test-only UPDATE reaches the pool directly
+        // (accessible here because `tests` is a submodule of `eventlog`, which
+        // owns the private `pool` field); no production code needs this.
+        sqlx::query(
+            "UPDATE requests SET terminal_at = datetime('now', '-2 hours') WHERE request_id = ?1",
+        )
+        .bind(id.as_str())
+        .execute(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!(l.purge_expired(Duration::from_secs(3600)).await.unwrap(), 1);
+        assert!(l.events_after(&id, 0).await.unwrap().is_empty());
+    }
 }
