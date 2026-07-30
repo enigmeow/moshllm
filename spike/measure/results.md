@@ -70,3 +70,24 @@ once the runs are done.
 > which Claude Code could read as a legitimate token count of zero. Amended --
 > see Task 13.
 
+## Caveat on the subscription-auth finding (added 2026-07-29, post-hoc)
+
+**This finding is probable, not verified.** The spike forwarded both
+`authorization` and `x-api-key` upstream and logged neither, so nothing in the
+measurement distinguishes which credential Claude Code actually sent. If
+`ANTHROPIC_API_KEY` had been set in the measuring shell, Claude Code would have
+sent `x-api-key` and the runs would have validated the **API-key** path while
+being recorded as validating the **subscription OAuth** path — a materially
+different conclusion, since design §3's whole OAuth-passthrough decision rests
+on the latter.
+
+Evidence it is nonetheless probable: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_BASE_URL`, and `ANTHROPIC_PROFILE` are all unset in a shell
+initialized from the same user profile.
+
+**How it gets settled without restoring the deleted spike:** the real gateway's
+`filter_forwardable` already extracts the credential and `Credential`'s `Debug`
+prints the *scheme* only (`Bearer` vs `x-api-key`) with the token redacted. The
+first genuine end-to-end run through `moshllm local` will therefore show which
+path is in use, safely and with no new code. Confirm it then.
+

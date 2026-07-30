@@ -20,12 +20,15 @@
 - **Claude Code retries failed requests itself** (observed ~10 attempts, recovering). Prefer an honest error over a plausible-looking success: an error the client can classify and retry beats a fabricated value it will trust.
 - Default retention **1 hour after terminal status**, configurable.
 - Gateway binds `127.0.0.1:7345` by default. Never a non-loopback interface without explicit configuration.
+- **Secrets and user content are protected by directory mode, not per-file chmod.** The state directory is created `0o700` on Unix. SQLite gives no mode option and creates `-wal`/`-shm` sidecars at runtime, so per-file chmod is unwinnable; a `0o700` directory covers `gateway.db` (journaled prompts and source), `relay.db` (those plus every recorded response), and the device key regardless of their own modes. The device key is additionally created atomically at `0o600`.
 - Header forward-allowlist only: `anthropic-version`, `anthropic-beta` (values forwarded intact), `Authorization`, `x-api-key`, `content-type`, `X-Claude-Code-Session-Id`, `X-Claude-Code-Agent-Id`, `X-Claude-Code-Parent-Agent-Id`. Everything else is dropped.
 - **No `resume_all` frame in v0.** One `resume_request` per active request on reconnect.
 - **One WebSocket** carries all `request_id`s. No connection pool.
 - Ordering is strict within a `request_id` and unspecified across different `request_id`s.
 - Concurrency target: 20 simultaneous streaming requests from one gateway.
 - Once SSE response headers are sent, every subsequent failure is expressed as an in-stream Anthropic-compatible error event — never an HTTP status.
+- **WebSocket inbound frame cap is 40 MiB**, matching Anthropic's 32 MB request ceiling plus JSON-envelope headroom. Sizing it to handshake frames is self-defeating: `start_request` carries a full request body, and an oversized frame closes the socket, which the gateway cannot distinguish from a tunnel drop — it reconnects and resends the same frame forever. Accepted trade: an unauthenticated peer can make the relay buffer up to 40 MiB pre-handshake. Connection-rate limiting belongs at the TLS-terminating reverse proxy.
+- **The gateway must reject an over-cap request body at the HTTP layer**, returning an Anthropic-shaped `request_too_large` error, rather than journaling it and killing the link on every reconnect. (Task 13/14.)
 
 ---
 
@@ -2453,9 +2456,11 @@ impl DeviceKey {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, signing.to_bytes())
-            .with_context(|| format!("writing device key {}", path.display()))?;
-        restrict_permissions(path)?;
+        // AMENDED: create the file already restricted rather than widening
+        // then narrowing. `fs::write` + chmod leaves the private key at umask
+        // default (usually 0o644) for a brief window; design §14.6 says
+        // "create the key with restrictive file permissions".
+        write_key_file(path, &signing.to_bytes())?;
         tracing::info!(path = %path.display(), "generated new device key");
         Ok(Self { signing })
     }
@@ -2491,16 +2496,23 @@ impl DeviceKey {
 }
 
 #[cfg(unix)]
-fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restricting permissions on {}", path.display()))?;
-    Ok(())
+fn write_key_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("writing device key {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("writing device key {}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> anyhow::Result<()> {
-    Ok(())
+fn write_key_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    std::fs::write(path, bytes)
+        .with_context(|| format!("writing device key {}", path.display()))
 }
 
 #[cfg(test)]
@@ -5537,6 +5549,40 @@ the `lib.rs` added in Task 15, which Task 18 depends on.
 
 **One ordering note for the implementer:** Task 15 introduces the `lib.rs` target
 that Tasks 16–18 require. Do not reorder Task 15 after them.
+
+## Added Requirements from Task 10's Security Reviews
+
+Two background security reviews fired on `relay/ws.rs` during Task 10. Both
+findings were real; the second was a regression introduced by the fix for the
+first. Recorded here so Tasks 16-18 inherit them.
+
+**Handshake limiter — three harness-only properties.** The `MAX_CONCURRENT_HANDSHAKES`
+semaphore cannot be meaningfully unit-tested (`session()` needs a live
+`WebSocket`). A tautological test asserting `tokio::sync::Semaphore`'s own
+contract was written and then deleted, because it would pass even if the limiter
+were never wired in. The harness must cover:
+
+1. An over-limit connection attempt receives HTTP 503 and no WebSocket is
+   established.
+2. A permit is released after successful auth — `MAX_CONCURRENT_HANDSHAKES + 1`
+   sequential gateways can each connect and authenticate, proving long-lived
+   sessions do not consume the pool.
+3. **Highest value:** a handshake failing at each rejection point returns its
+   permit. A leaked permit silently shrinks the pool until the relay refuses
+   every connection, with nothing failing.
+
+**Handshake deadline is mandatory, not optional.** The semaphore bounds pre-auth
+memory but, without a timeout, converts an expensive memory attack into a cheap
+lockout: `next_frame` awaits `stream.next()` indefinitely, so
+`MAX_CONCURRENT_HANDSHAKES` peers that connect and send nothing hold every permit
+forever. Any connection-limiting mechanism in this codebase must ship with a
+deadline on the limited phase.
+
+**Over-cap frame handling.** A `start_request` exceeding the 40 MiB cap must fail
+cleanly rather than closing the socket. The gateway cannot distinguish a
+size-kill from a tunnel drop, so it would resend from its journal forever. The
+gateway should reject an over-cap body at the HTTP layer with an
+Anthropic-shaped `request_too_large` before journaling it.
 
 ## Remaining Work (not tasks in this plan)
 
