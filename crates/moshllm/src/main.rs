@@ -40,8 +40,9 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Relay => {
-            tracing::info!(bind = %cfg.relay_bind, "relay not yet implemented");
-            Ok(())
+            let log = std::sync::Arc::new(relay::eventlog::EventLog::open(&cfg.eventlog_path).await?);
+            let devices = std::sync::Arc::new(relay::devices::DeviceRegistry::from_env()?);
+            relay::ws::serve(cfg, log, devices).await
         }
     }
 }
