@@ -38,12 +38,12 @@ pub async fn serve(
 }
 
 /// Cap on inbound WebSocket message/frame size, applied before any auth check.
-/// The relay is internet-facing (a self-hosted VPS behind public `wss://`), so an
-/// unauthenticated peer must not be able to make it buffer arbitrary amounts of
-/// data per connection. 1 MiB comfortably covers handshake frames (a few hundred
-/// bytes); whether it is enough for `start_request` bodies once Task 12 wires the
-/// frame loop is an open question flagged in the Task 10 fix report.
-const MAX_INBOUND_MESSAGE_BYTES: usize = 1 << 20;
+/// 40 MiB: start_request wraps a full Anthropic request body, and Anthropic's
+/// own request ceiling is 32 MB. Headroom covers our JSON envelope. Sizing this
+/// to handshake frames instead would be self-defeating: an oversized frame
+/// closes the socket, the gateway cannot tell that from a tunnel drop, and it
+/// reconnects and resends the same frame forever.
+const MAX_INBOUND_MESSAGE_BYTES: usize = 40 << 20;
 
 async fn upgrade(ws: WebSocketUpgrade, State(state): State<RelayState>) -> Response {
     ws.max_message_size(MAX_INBOUND_MESSAGE_BYTES)
