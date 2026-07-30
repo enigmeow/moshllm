@@ -37,12 +37,22 @@ pub async fn serve(
     Ok(())
 }
 
+/// Cap on inbound WebSocket message/frame size, applied before any auth check.
+/// The relay is internet-facing (a self-hosted VPS behind public `wss://`), so an
+/// unauthenticated peer must not be able to make it buffer arbitrary amounts of
+/// data per connection. 1 MiB comfortably covers handshake frames (a few hundred
+/// bytes); whether it is enough for `start_request` bodies once Task 12 wires the
+/// frame loop is an open question flagged in the Task 10 fix report.
+const MAX_INBOUND_MESSAGE_BYTES: usize = 1 << 20;
+
 async fn upgrade(ws: WebSocketUpgrade, State(state): State<RelayState>) -> Response {
-    ws.on_upgrade(move |socket| async move {
-        if let Err(e) = session(socket, state).await {
-            tracing::warn!(error = %e, "link session ended");
-        }
-    })
+    ws.max_message_size(MAX_INBOUND_MESSAGE_BYTES)
+        .max_frame_size(MAX_INBOUND_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            if let Err(e) = session(socket, state).await {
+                tracing::warn!(error = %e, "link session ended");
+            }
+        })
 }
 
 /// Run the handshake, then hand off to the frame loop.
@@ -80,6 +90,13 @@ async fn session(socket: WebSocket, state: RelayState) -> anyhow::Result<()> {
         Frame::AuthResponse(r) => r,
         other => anyhow::bail!("expected auth_response, got {other:?}"),
     };
+    if resp.client_id != hello.client_id {
+        anyhow::bail!(
+            "client_id mismatch: hello claimed {}, auth_response claimed {}",
+            hello.client_id,
+            resp.client_id
+        );
+    }
     let Some(pubkey) = state.devices.public_key_for(&resp.client_id) else {
         anyhow::bail!("unknown device {}", resp.client_id);
     };
