@@ -11,7 +11,9 @@ use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use moshllm_proto::{AuthChallenge, Frame, HelloAck};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -60,6 +62,18 @@ pub async fn serve(
 /// reconnects and resends the same frame forever.
 const MAX_INBOUND_MESSAGE_BYTES: usize = 40 << 20;
 
+/// Ceiling on total handshake duration, from the first frame read through
+/// sending `hello_ack`. A connection limiter without a deadline on the bounded
+/// phase is not a mitigation, it's a lockout vector: a peer that completes the
+/// WebSocket upgrade and acquires a handshake permit, then sends nothing at
+/// all, would otherwise hold that permit forever, and `MAX_CONCURRENT_HANDSHAKES`
+/// such peers would lock out every legitimate gateway -- a handshake stall
+/// turned into a total denial of service by the very limiter meant to bound
+/// resource use. 10s is generous: the handshake is two round trips of
+/// sub-kilobyte frames plus one signature verification; a legitimate gateway on
+/// a bad link completes it in well under a second.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn upgrade(ws: WebSocketUpgrade, State(state): State<RelayState>) -> Response {
     // Acquired here, before the WebSocket upgrade completes, rather than at the
     // top of `session`: a plain HTTP 503 costs less than finishing the upgrade
@@ -82,13 +96,15 @@ async fn upgrade(ws: WebSocketUpgrade, State(state): State<RelayState>) -> Respo
         })
 }
 
-/// Run the handshake, then hand off to the frame loop.
+/// Run the handshake under `HANDSHAKE_TIMEOUT`, then hand off to the frame loop.
 ///
 /// `handshake_permit` bounds concurrent not-yet-authenticated connections (see
-/// `MAX_CONCURRENT_HANDSHAKES`). It is dropped right after `hello_ack` is sent,
-/// not held for the session's lifetime: a handful of long-lived authenticated
-/// gateway connections must not permanently occupy handshake slots and lock out
-/// every later connection attempt.
+/// `MAX_CONCURRENT_HANDSHAKES`). It is owned by this function, not by the timed
+/// `handshake` future below, and is dropped right after `hello_ack` is sent --
+/// not held for the session's lifetime, and not held any differently on a
+/// timeout than on any other rejection path already verified to release it. A
+/// handful of long-lived authenticated gateway connections must not permanently
+/// occupy handshake slots and lock out every later connection attempt.
 async fn session(
     socket: WebSocket,
     state: RelayState,
@@ -96,8 +112,33 @@ async fn session(
 ) -> anyhow::Result<()> {
     let (mut sink, mut stream) = socket.split();
 
+    // The entire pre-auth phase runs under one deadline, not a per-frame one:
+    // a per-frame timeout would let an attacker send a single byte every
+    // `HANDSHAKE_TIMEOUT` and stay connected indefinitely. This scope ends at
+    // `hello_ack` -- it does not, and must not, wrap `run_frame_loop`, which is
+    // expected to run for hours once a device is authenticated.
+    let client_id = timeout(HANDSHAKE_TIMEOUT, handshake(&mut sink, &mut stream, &state))
+        .await
+        .map_err(|_| anyhow::anyhow!("handshake timed out after {HANDSHAKE_TIMEOUT:?}"))??;
+
+    // Authentication succeeded: release the handshake slot before the
+    // (potentially long-lived) frame loop takes over.
+    drop(handshake_permit);
+
+    crate::relay::registry::run_frame_loop(sink, stream, state, client_id).await
+}
+
+/// Runs `hello` -> `auth_challenge` -> `auth_response` -> `hello_ack` and
+/// returns the authenticated `client_id`. Callers must bound this with
+/// `HANDSHAKE_TIMEOUT` (via `session`) -- it awaits network I/O from an
+/// unauthenticated peer with no deadline of its own.
+async fn handshake(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<WebSocket>,
+    state: &RelayState,
+) -> anyhow::Result<String> {
     // 1. Expect `hello`.
-    let hello = match next_frame(&mut stream).await? {
+    let hello = match next_frame(stream).await? {
         Frame::Hello(h) => h,
         other => anyhow::bail!("expected hello, got {other:?}"),
     };
@@ -113,7 +154,7 @@ async fn session(
     let nonce = verify::new_nonce();
     let server_time = now_rfc3339();
     send(
-        &mut sink,
+        sink,
         &Frame::AuthChallenge(AuthChallenge {
             client_id: hello.client_id.clone(),
             nonce: nonce.clone(),
@@ -123,7 +164,7 @@ async fn session(
     .await?;
 
     // 3. Verify the response.
-    let resp = match next_frame(&mut stream).await? {
+    let resp = match next_frame(stream).await? {
         Frame::AuthResponse(r) => r,
         other => anyhow::bail!("expected auth_response, got {other:?}"),
     };
@@ -152,7 +193,7 @@ async fn session(
 
     // 4. Accept.
     send(
-        &mut sink,
+        sink,
         &Frame::HelloAck(HelloAck {
             protocol_version: PROTOCOL_VERSION,
             relay_id: "relay_local".into(),
@@ -161,11 +202,7 @@ async fn session(
     )
     .await?;
 
-    // Authentication succeeded: release the handshake slot before the
-    // (potentially long-lived) frame loop takes over.
-    drop(handshake_permit);
-
-    crate::relay::registry::run_frame_loop(sink, stream, state, resp.client_id).await
+    Ok(resp.client_id)
 }
 
 async fn next_frame(
