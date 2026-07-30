@@ -58,7 +58,13 @@ impl Journal {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
         let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
             .context("building sqlite options")?
-            .create_if_missing(true);
+            .create_if_missing(true)
+            // Same reasoning as EventLog::open: WAL lets readers proceed
+            // during a write, and busy_timeout makes genuine contention
+            // across this pool's multiple connections queue instead of
+            // failing immediately with "database is locked".
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5));
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         Ok(Self { pool })

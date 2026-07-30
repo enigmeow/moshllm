@@ -50,7 +50,15 @@ impl EventLog {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
         let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
             .context("building sqlite options")?
-            .create_if_missing(true);
+            .create_if_missing(true)
+            // WAL lets readers proceed while a writer holds the lock, and
+            // busy_timeout makes genuine write contention across the pool's
+            // multiple connections queue instead of failing immediately with
+            // "database is locked". Neither one, alone or together, fixes
+            // the read-then-write upgrade deadlock in `append_event` — that
+            // requires the single-statement INSERT below.
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         Ok(Self { pool })
@@ -116,31 +124,47 @@ impl EventLog {
 
     /// Append one upstream SSE event, assigning the next `server_seq` for this
     /// request. Monotonic per `request_id`; no cross-request ordering.
+    ///
+    /// This used to be `pool.begin()` + `SELECT MAX(server_seq)` +
+    /// `INSERT` inside a deferred transaction. That shape is a classic
+    /// SQLite upgrade deadlock under concurrency: the SELECT takes a shared
+    /// read lock, and two concurrent callers both holding that read lock
+    /// then both try to upgrade to a write lock for the INSERT — neither can
+    /// proceed, and `busy_timeout` cannot help because it's not ordinary
+    /// contention for a lock that will be released, it's a mutual wait.
+    ///
+    /// The fix is to do it in one statement: the INSERT computes its own
+    /// `server_seq` via a correlated subquery in the VALUES list. SQLite
+    /// evaluates that subquery as part of taking the write lock for the
+    /// INSERT itself, so there is no separate read step and thus nothing to
+    /// deadlock on — concurrent callers simply queue for the write lock
+    /// (which `busy_timeout` now covers) and each one's subquery sees the
+    /// previous one's committed row.
     pub async fn append_event(
         &self,
         id: &RequestId,
         event_name: &str,
         event_data: &serde_json::Value,
     ) -> anyhow::Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let max: Option<i64> =
-            sqlx::query("SELECT MAX(server_seq) AS m FROM events WHERE request_id = ?1")
-                .bind(id.as_str())
-                .fetch_one(&mut *tx)
-                .await?
-                .get("m");
-        let seq = max.unwrap_or(0) + 1;
-        sqlx::query(
+        // `RETURNING` reports the `server_seq` actually written by *this*
+        // INSERT (SQLite evaluates it against the just-inserted row, not a
+        // fresh SELECT), so it can't observe a different concurrent
+        // request's row the way a follow-up read could.
+        let seq: i64 = sqlx::query_scalar(
             "INSERT INTO events (request_id, server_seq, event_name, event_data)
-             VALUES (?1,?2,?3,?4)",
+             VALUES (
+                 ?1,
+                 (SELECT COALESCE(MAX(server_seq), 0) + 1 FROM events WHERE request_id = ?1),
+                 ?2,
+                 ?3
+             )
+             RETURNING server_seq",
         )
         .bind(id.as_str())
-        .bind(seq)
         .bind(event_name)
         .bind(serde_json::to_string(event_data)?)
-        .execute(&mut *tx)
+        .fetch_one(&self.pool)
         .await?;
-        tx.commit().await?;
         Ok(seq as u64)
     }
 
@@ -244,6 +268,7 @@ impl EventLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn headers() -> Headers {
         vec![("anthropic-version".into(), "2023-06-01".into())]
@@ -251,6 +276,105 @@ mod tests {
 
     async fn log() -> EventLog {
         EventLog::open_memory().await.unwrap()
+    }
+
+    /// A unique, file-backed temp path. Concurrency bugs caused by SQLite's
+    /// locking model (as opposed to bugs in our own logic) don't reproduce
+    /// against `:memory:` — the memory pool here is `max_connections(1)`
+    /// anyway, so only one connection ever exists and there is nothing to
+    /// contend over. A real file with the production pool (`max_connections(8)`)
+    /// is required to exercise genuine multi-connection contention.
+    fn tempdir() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "moshllm-eventlog-test-{}",
+            crate::auth::verify::new_nonce().replace(['/', '+'], "_")
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// Reproduces the "database is locked" bug: N concurrent `append_event`
+    /// calls against the SAME `request_id`, on a file-backed pool with more
+    /// than one connection. Before the fix, `append_event` opened a deferred
+    /// transaction, read `MAX(server_seq)`, then wrote — two concurrent
+    /// transactions both hold the shared read lock taken by the SELECT and
+    /// then both try to upgrade to a write lock, which SQLite cannot resolve
+    /// (an upgrade deadlock, not ordinary busy contention that `busy_timeout`
+    /// could queue through). Every call must succeed and the assigned
+    /// sequences must be exactly `1..=N`, no gaps, no duplicates.
+    #[tokio::test]
+    async fn concurrent_appends_to_the_same_request_id_are_gap_free_and_duplicate_free() {
+        let dir = tempdir();
+        let log = Arc::new(EventLog::open(&dir.join("events.db")).await.unwrap());
+        let id = RequestId::from_string("req_concurrent".into());
+        log.create_request(&id, "sha256:a", &headers(), "{}", "c").await.unwrap();
+
+        const N: usize = 12;
+        let mut handles = Vec::with_capacity(N);
+        for i in 0..N {
+            let log = Arc::clone(&log);
+            let id = id.clone();
+            handles.push(tokio::spawn(async move {
+                log.append_event(&id, "content_block_delta", &serde_json::json!({"i": i}))
+                    .await
+            }));
+        }
+
+        let mut seqs = Vec::with_capacity(N);
+        for h in handles {
+            let seq = h
+                .await
+                .unwrap()
+                .expect("append_event must not fail under concurrent contention");
+            seqs.push(seq);
+        }
+        seqs.sort_unstable();
+        assert_eq!(
+            seqs,
+            (1..=N as u64).collect::<Vec<_>>(),
+            "sequences must be exactly 1..=N with no gaps or duplicates"
+        );
+
+        let replayed = log.events_after(&id, 0).await.unwrap();
+        let replayed_seqs: Vec<u64> = replayed.iter().map(|e| e.server_seq).collect();
+        assert_eq!(
+            replayed_seqs,
+            (1..=N as u64).collect::<Vec<_>>(),
+            "events_after must replay all N events in ascending order"
+        );
+    }
+
+    /// The 20-concurrent-stream acceptance test produces writes across many
+    /// DIFFERENT `request_id`s at once, not just contention within one. This
+    /// must also succeed cleanly (and does even before the fix, since
+    /// separate request_ids don't share a `MAX(server_seq)` read — but it's
+    /// worth pinning so a future change doesn't regress it).
+    #[tokio::test]
+    async fn concurrent_appends_across_different_request_ids_all_start_at_one() {
+        let dir = tempdir();
+        let log = Arc::new(EventLog::open(&dir.join("events.db")).await.unwrap());
+
+        const N: usize = 12;
+        let mut handles = Vec::with_capacity(N);
+        for i in 0..N {
+            let log = Arc::clone(&log);
+            handles.push(tokio::spawn(async move {
+                let id = RequestId::from_string(format!("req_{i}"));
+                log.create_request(&id, "sha256:a", &headers(), "{}", "c")
+                    .await
+                    .unwrap();
+                log.append_event(&id, "content_block_delta", &serde_json::json!({"i": i}))
+                    .await
+            }));
+        }
+
+        for h in handles {
+            let seq = h
+                .await
+                .unwrap()
+                .expect("append_event must not fail under concurrent contention");
+            assert_eq!(seq, 1, "each distinct request_id starts its own sequence at 1");
+        }
     }
 
     #[tokio::test]

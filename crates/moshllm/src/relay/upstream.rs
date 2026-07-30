@@ -194,7 +194,42 @@ pub async fn run(
                         tracing::debug!(%id, "gateway detached; continuing to record");
                     }
                 }
-                Err(e) => tracing::error!(%id, error = %e, "failed to append event"),
+                Err(e) => {
+                    // Persist-before-forward means an append failure here is
+                    // not recoverable in place: the event is neither
+                    // recorded nor forwarded, and continuing the stream
+                    // would leave a silent, unreplayable hole in the
+                    // response. Treat it as terminal, exactly like the
+                    // mid-stream read-error path above — record a best
+                    // effort "error" event (falling back to `last_seq`, the
+                    // last event that *did* persist, if even that fails),
+                    // mark the request failed, and tell the client with a
+                    // retryable error rather than silently dropping data.
+                    tracing::error!(
+                        %id,
+                        error = %e,
+                        "failed to append event; ending stream as a retryable failure instead of forwarding an unreplayable event"
+                    );
+                    let message = format!("failed to persist event: {e}");
+                    let error_seq = log
+                        .append_event(&id, "error", &serde_json::json!({"message": message}))
+                        .await
+                        .unwrap_or(last_seq);
+                    let _ = log
+                        .mark_terminal(&id, TerminalStatus::Failed, error_seq, message_id.as_deref())
+                        .await;
+                    let _ = out
+                        .send(Frame::RequestError(RequestError {
+                            request_id: id,
+                            server_seq: error_seq,
+                            source: "relay".into(),
+                            retryable: true,
+                            status_code: None,
+                            message,
+                        }))
+                        .await;
+                    return;
+                }
             }
         }
     }
