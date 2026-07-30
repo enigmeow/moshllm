@@ -25,9 +25,7 @@ impl DeviceKey {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, signing.to_bytes())
-            .with_context(|| format!("writing device key {}", path.display()))?;
-        restrict_permissions(path)?;
+        write_key_file(path, &signing.to_bytes())?;
         tracing::info!(path = %path.display(), "generated new device key");
         Ok(Self { signing })
     }
@@ -63,16 +61,23 @@ impl DeviceKey {
 }
 
 #[cfg(unix)]
-fn restrict_permissions(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("restricting permissions on {}", path.display()))?;
-    Ok(())
+fn write_key_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("writing device key {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("writing device key {}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> anyhow::Result<()> {
-    Ok(())
+fn write_key_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    std::fs::write(path, bytes)
+        .with_context(|| format!("writing device key {}", path.display()))
 }
 
 #[cfg(test)]

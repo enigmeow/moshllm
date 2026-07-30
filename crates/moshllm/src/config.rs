@@ -71,11 +71,69 @@ impl Config {
     }
 
     /// Create the state directory for whichever paths this process will use.
+    ///
+    /// The directory holds `gateway.db`/`relay.db` (journaled prompts and
+    /// model responses) and the device private key, so on Unix it is created
+    /// (or, for the default `~/.moshllm` layout, corrected) to `0o700` —
+    /// nothing else on the machine can even traverse into it, regardless of
+    /// what mode the files inside end up with (sqlite's `-wal`/`-shm`
+    /// sidecars in particular are outside our control).
+    ///
+    /// We only touch the mode when we know we own the directory's semantics:
+    /// either we just created it, or it is the default `~/.moshllm` path. An
+    /// explicit `MOSHLLM_STATE_DIR` that already existed (e.g. a shared
+    /// directory like `/tmp/foo`) is left alone — forcibly narrowing a
+    /// directory the operator pointed us at, and did not ask us to create,
+    /// would be surprising and potentially break other uses of that path.
     pub fn ensure_state_dir(&self) -> anyhow::Result<()> {
         if let Some(parent) = self.journal_path.parent() {
+            let already_existed = parent.exists();
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating state dir {}", parent.display()))?;
+
+            // We just created it, or it's the app-managed default (~/.moshllm,
+            // not an operator-supplied MOSHLLM_STATE_DIR override) -> safe to
+            // own the mode. An override that already existed is left alone.
+            #[cfg(unix)]
+            if !already_existed || std::env::var_os("MOSHLLM_STATE_DIR").is_none() {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("restricting permissions on {}", parent.display()))?;
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir() -> PathBuf {
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::env::temp_dir().join(format!("moshllm-config-test-{suffix}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir();
+        let cfg = Config {
+            journal_path: dir.join("gateway.db"),
+            eventlog_path: dir.join("relay.db"),
+            device_key_path: dir.join("device.ed25519"),
+            ..Config::default()
+        };
+        cfg.ensure_state_dir().unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "state dir must not be group- or world-accessible");
     }
 }
