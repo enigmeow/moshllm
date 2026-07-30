@@ -400,7 +400,7 @@ pub async fn run_frame_loop(
     // flips `out_attached` back to `false` immediately, via ordinary Rust
     // drop glue rather than something this function has to remember to do.
     drop(write_tx);
-    let _ = writer;
+    drop(writer);
     tracing::info!(%client_id, active = tasks.len(), "gateway detached; upstream tasks continue");
     Ok(())
 }

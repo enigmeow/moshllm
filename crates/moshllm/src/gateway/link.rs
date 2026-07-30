@@ -250,7 +250,7 @@ type Stream = futures_util::stream::SplitStream<
 >;
 
 async fn send_frame(sink: &mut Sink, frame: &Frame) -> anyhow::Result<()> {
-    sink.send(Message::Text(serde_json::to_string(frame)?.into())).await?;
+    sink.send(Message::Text(serde_json::to_string(frame)?)).await?;
     Ok(())
 }
 

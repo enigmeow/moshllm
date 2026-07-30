@@ -86,6 +86,7 @@ async fn forward_or_drop(
 
 /// Open the real Anthropic request and pump its SSE events into the log and out
 /// to the gateway. Terminal outcome is always signalled exactly once.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     id: RequestId,
     path: String,
