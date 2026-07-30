@@ -5550,6 +5550,27 @@ the `lib.rs` added in Task 15, which Task 18 depends on.
 **One ordering note for the implementer:** Task 15 introduces the `lib.rs` target
 that Tasks 16–18 require. Do not reorder Task 15 after them.
 
+## Added Requirement from Task 12's Review
+
+**Gateway-side sequence-gap detection.** The relay persists every event before
+forwarding it, so the event log is always complete even when forwarding is not.
+That makes dropping a forward *safe in principle* — the gateway could re-request
+the gap. It is **not** safe today, because the gateway advances
+`last_emitted_server_seq` per event received and has no gap detection: a dropped
+forward would be permanently lost unless the link happened to drop and trigger a
+resume.
+
+Consequence for v0: the relay must **never** drop a forward to relieve
+backpressure. A slow gateway must produce a visible failure, not a silent gap.
+Task 12's slow-link fix therefore uses a dedicated writer task rather than
+`try_send`-and-drop.
+
+If gap detection is added later — the gateway noticing `server_seq` jumped and
+issuing a `resume_request` for that request — then drop-under-pressure becomes
+the better strategy, since the log is already the source of truth and forwarding
+can be best-effort. That is the natural next step for this subsystem and is
+recorded here so the reasoning is not relearned.
+
 ## Added Requirements from Task 10's Security Reviews
 
 Two background security reviews fired on `relay/ws.rs` during Task 10. Both

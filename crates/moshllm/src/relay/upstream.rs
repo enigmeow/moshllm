@@ -13,8 +13,11 @@ pub fn anthropic_base() -> String {
 }
 
 /// Parse one SSE block (the text between blank-line separators) into an event
-/// name and its JSON payload. Returns None for comments and unparseable blocks —
-/// the caller logs and skips rather than tearing down the stream.
+/// name and its JSON payload. Returns None for comment-only/empty blocks (no
+/// `data:` line — comments and heartbeats, expected) and for blocks that had
+/// a `data:` line but still failed to parse or lacked a usable name
+/// (anomalous). The caller skips both cases rather than tearing down the
+/// stream, but only logs the latter — see `has_non_empty_data_line` in `run`.
 pub fn parse_sse_block(block: &str) -> Option<(String, serde_json::Value)> {
     let mut name: Option<String> = None;
     let mut data = String::new();
@@ -112,12 +115,56 @@ pub async fn run(
     let mut message_id: Option<String> = None;
 
     while let Some(chunk) = stream.next().await {
-        let Ok(bytes) = chunk else { break };
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                // A read error mid-stream is a genuine failure, not a normal
+                // end of stream — the response may be truncated. Reporting it
+                // as `Completed` would hand Claude Code data it cannot trust
+                // as complete, so report a retryable failure instead, exactly
+                // once, and stop. This also covers a partial trailing block
+                // left in `buf`: it is discarded, but the caller now learns
+                // the stream ended abnormally rather than being told it
+                // finished cleanly.
+                let seq = log
+                    .append_event(&id, "error", &serde_json::json!({"message": e.to_string()}))
+                    .await
+                    .unwrap_or(last_seq);
+                let _ = log
+                    .mark_terminal(&id, TerminalStatus::Failed, seq, message_id.as_deref())
+                    .await;
+                let _ = out
+                    .send(Frame::RequestError(RequestError {
+                        request_id: id,
+                        server_seq: seq,
+                        source: "anthropic".into(),
+                        retryable: true,
+                        status_code: None,
+                        message: e.to_string(),
+                    }))
+                    .await;
+                return;
+            }
+        };
         buf.push_str(&String::from_utf8_lossy(&bytes));
 
         while let Some(idx) = buf.find("\n\n") {
             let block: String = buf.drain(..idx + 2).collect();
-            let Some((name, data)) = parse_sse_block(block.trim_end()) else { continue };
+            let trimmed = block.trim_end();
+            let Some((name, data)) = parse_sse_block(trimmed) else {
+                // Comments and heartbeats have no non-empty `data:` line and
+                // are expected; stay silent — logging every heartbeat would
+                // be noise. A block that did carry data but still failed to
+                // parse is anomalous, so it is worth a log: `warn`, with a
+                // short excerpt of the (credential-free — this is event
+                // payload, never headers or the credential) block for
+                // diagnosis.
+                if has_non_empty_data_line(trimmed) {
+                    let excerpt: String = trimmed.chars().take(200).collect();
+                    tracing::warn!(%id, excerpt = %excerpt, "unparseable SSE block; skipping");
+                }
+                continue;
+            };
 
             if name == "message_start" {
                 message_id = data
@@ -165,6 +212,17 @@ pub async fn run(
         .await;
 }
 
+/// True if `block` has a `data:` line whose content (after the SSE-mandated
+/// leading space) is non-empty. Mirrors the emptiness check inside
+/// `parse_sse_block` so the caller can tell "no data at all" (a comment or
+/// heartbeat) from "had data, still failed to parse" without re-parsing.
+fn has_non_empty_data_line(block: &str) -> bool {
+    block
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .any(|rest| !rest.trim_start().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +263,18 @@ mod tests {
         let block = "event: x\ndata: {\"a\":\ndata: 1}";
         let (_, data) = parse_sse_block(block).unwrap();
         assert_eq!(data["a"], 1);
+    }
+
+    #[test]
+    fn has_non_empty_data_line_is_false_for_comments_and_empty_blocks() {
+        assert!(!has_non_empty_data_line(": heartbeat"));
+        assert!(!has_non_empty_data_line(""));
+        assert!(!has_non_empty_data_line("data: \ndata:   "));
+    }
+
+    #[test]
+    fn has_non_empty_data_line_is_true_when_data_carries_content() {
+        assert!(has_non_empty_data_line("event: x\ndata: {not json"));
+        assert!(has_non_empty_data_line("data:{\"type\":\"ping\"}"));
     }
 }
