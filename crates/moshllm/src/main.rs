@@ -16,7 +16,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the local gateway Claude Code connects to.
-    Local,
+    Local {
+        /// Print this device's client id and public key, then exit. Paste the
+        /// public key into the relay's MOSHLLM_AUTHORIZED_KEYS.
+        #[arg(long)]
+        show_device_id: bool,
+    },
     /// Run the cloud relay that holds the Anthropic connection.
     Relay,
 }
@@ -35,10 +40,16 @@ async fn main() -> anyhow::Result<()> {
     cfg.ensure_state_dir()?;
 
     match cli.command {
-        Command::Local => {
+        Command::Local { show_device_id } => {
             let key = std::sync::Arc::new(auth::device::DeviceKey::load_or_create(
                 &cfg.device_key_path,
             )?);
+            if show_device_id {
+                println!("client_id:  {}", key.client_id());
+                println!("public_key: {}", key.public_key_b64());
+                println!("fingerprint: {}", key.fingerprint());
+                return Ok(());
+            }
             tracing::info!(
                 client_id = %key.client_id(),
                 public_key = %key.public_key_b64(),
