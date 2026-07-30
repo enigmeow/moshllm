@@ -15,6 +15,43 @@ pub fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(ms.min(30_000))
 }
 
+/// How one `connect_once` attempt ended, once it has gotten far enough to
+/// distinguish these cases (a pre-handshake failure is always `Err` and
+/// never reaches this type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkOutcome {
+    /// Every `LinkHandle` was dropped -- there is no longer anything to
+    /// serve. The reconnect loop must stop, not treat this as a failure to
+    /// retry: retrying here means reconnecting to the relay roughly every
+    /// 250ms forever with nobody left to use the link.
+    Terminal,
+    /// The handshake completed and at least one frame flowed in either
+    /// direction before the connection closed. A genuine mid-session drop
+    /// (the tunnel case this whole module exists for); reset backoff.
+    ClosedAfterTraffic,
+    /// The handshake completed but the connection closed before any frame
+    /// flowed. Indistinguishable from a healthy session only in that both
+    /// follow a successful `hello_ack` -- this one accepted the gateway and
+    /// then dropped it immediately, which is not healthy. Treated like a
+    /// failure so backoff still escalates.
+    ClosedWithoutTraffic,
+}
+
+/// Pure decision: given how the last `connect_once` attempt ended and the
+/// current `attempt` counter, compute the next `attempt` counter and whether
+/// the reconnect loop should keep going. Kept separate from `connect_once`
+/// and `LinkHandle::spawn` so this is the single place the
+/// terminal-vs-retry, reset-vs-increment decision lives, and so it is
+/// unit-testable without a live WebSocket.
+fn reconnect_decision(outcome: &anyhow::Result<LinkOutcome>, attempt: u32) -> (u32, bool) {
+    match outcome {
+        Ok(LinkOutcome::Terminal) => (attempt, false),
+        Ok(LinkOutcome::ClosedAfterTraffic) => (0, true),
+        Ok(LinkOutcome::ClosedWithoutTraffic) => (attempt.saturating_add(1), true),
+        Err(_) => (attempt.saturating_add(1), true),
+    }
+}
+
 #[derive(Clone)]
 pub struct LinkHandle {
     outbound: mpsc::Sender<Frame>,
@@ -46,20 +83,35 @@ impl LinkHandle {
         tokio::spawn(async move {
             let mut attempt = 0u32;
             loop {
-                match connect_once(&cfg, &key, &inbound, &mut outbound_rx, &connected, &connected_tx)
-                    .await
-                {
-                    Ok(()) => {
-                        tracing::warn!("link closed cleanly; reconnecting");
-                        attempt = 0;
+                let outcome =
+                    connect_once(&cfg, &key, &inbound, &mut outbound_rx, &connected, &connected_tx)
+                        .await;
+                connected.store(false, Ordering::SeqCst);
+                let _ = connected_tx.send(false);
+
+                match &outcome {
+                    Ok(LinkOutcome::Terminal) => {
+                        tracing::info!("no LinkHandle remains; exiting reconnect loop");
+                    }
+                    Ok(LinkOutcome::ClosedAfterTraffic) => {
+                        tracing::warn!("link closed cleanly after exchanging frames; reconnecting");
+                    }
+                    Ok(LinkOutcome::ClosedWithoutTraffic) => {
+                        tracing::warn!(
+                            attempt,
+                            "link closed before exchanging any frames; backing off"
+                        );
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, attempt, "link failed; reconnecting");
-                        attempt = attempt.saturating_add(1);
                     }
                 }
-                connected.store(false, Ordering::SeqCst);
-                let _ = connected_tx.send(false);
+
+                let (next_attempt, keep_going) = reconnect_decision(&outcome, attempt);
+                attempt = next_attempt;
+                if !keep_going {
+                    return;
+                }
                 tokio::time::sleep(backoff(attempt)).await;
             }
         });
@@ -75,7 +127,7 @@ async fn connect_once(
     outbound_rx: &mut mpsc::Receiver<Frame>,
     connected: &Arc<AtomicBool>,
     connected_tx: &watch::Sender<bool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<LinkOutcome> {
     let (ws, _) = tokio_tungstenite::connect_async(&cfg.relay_url).await?;
     let (mut sink, mut stream) = ws.split();
 
@@ -121,26 +173,47 @@ async fn connect_once(
     let _ = connected_tx.send(true);
     tracing::info!(client_id = %client_id, "link established");
 
-    // Pump both directions until either side stops.
+    // Pump both directions until either side stops. `saw_traffic` records
+    // whether any application frame flowed in either direction, so a close
+    // can be classified as a genuine mid-session drop (reset backoff) versus
+    // a session accepted and immediately dropped with nothing exchanged
+    // (treat like a failure) -- see `reconnect_decision`. WebSocket-level
+    // ping/pong is not application traffic and does not set it.
+    let mut saw_traffic = false;
     loop {
         tokio::select! {
             out = outbound_rx.recv() => match out {
-                Some(f) => send_frame(&mut sink, &f).await?,
-                None => return Ok(()),
+                Some(f) => {
+                    send_frame(&mut sink, &f).await?;
+                    saw_traffic = true;
+                }
+                // Every LinkHandle was dropped: nobody is left to serve.
+                // Terminal regardless of saw_traffic -- this is checked
+                // before any traffic-based classification applies.
+                None => return Ok(LinkOutcome::Terminal),
             },
             inb = stream.next() => match inb {
                 Some(Ok(Message::Text(t))) => {
                     let frame: Frame = serde_json::from_str(&t)?;
+                    saw_traffic = true;
                     if inbound.send(frame).await.is_err() {
-                        return Ok(());
+                        return Ok(closed_outcome(saw_traffic));
                     }
                 }
                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_))) | None => return Ok(()),
+                Some(Ok(Message::Close(_))) | None => return Ok(closed_outcome(saw_traffic)),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(e.into()),
             },
         }
+    }
+}
+
+fn closed_outcome(saw_traffic: bool) -> LinkOutcome {
+    if saw_traffic {
+        LinkOutcome::ClosedAfterTraffic
+    } else {
+        LinkOutcome::ClosedWithoutTraffic
     }
 }
 
@@ -187,5 +260,46 @@ mod tests {
         for attempt in 0..40 {
             assert!(backoff(attempt) >= Duration::from_millis(250));
         }
+    }
+
+    #[test]
+    fn terminal_stops_the_loop_without_touching_attempt() {
+        let (next, keep_going) = reconnect_decision(&Ok(LinkOutcome::Terminal), 5);
+        assert_eq!(next, 5, "attempt is moot once the loop is stopping, but must not be reset");
+        assert!(!keep_going, "dropping every LinkHandle must stop the reconnect loop");
+    }
+
+    #[test]
+    fn traffic_before_close_resets_backoff() {
+        let (next, keep_going) = reconnect_decision(&Ok(LinkOutcome::ClosedAfterTraffic), 5);
+        assert_eq!(next, 0, "a genuine mid-session drop should reset backoff");
+        assert!(keep_going);
+    }
+
+    #[test]
+    fn empty_close_backs_off_like_a_failure() {
+        let (next, keep_going) = reconnect_decision(&Ok(LinkOutcome::ClosedWithoutTraffic), 5);
+        assert_eq!(
+            next, 6,
+            "a session accepted and immediately dropped with zero frames must not reset backoff"
+        );
+        assert!(keep_going);
+    }
+
+    #[test]
+    fn handshake_or_transport_error_backs_off() {
+        let (next, keep_going) = reconnect_decision(&Err(anyhow::anyhow!("boom")), 5);
+        assert_eq!(next, 6);
+        assert!(keep_going);
+    }
+
+    #[test]
+    fn terminal_takes_priority_at_attempt_zero_too() {
+        // Regression guard for the "no LinkHandle remains" path being hit on
+        // the very first connection attempt, before any failure has ever
+        // occurred.
+        let (next, keep_going) = reconnect_decision(&Ok(LinkOutcome::Terminal), 0);
+        assert_eq!(next, 0);
+        assert!(!keep_going);
     }
 }
