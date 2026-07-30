@@ -36,8 +36,41 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Local => {
-            tracing::info!(bind = %cfg.gateway_bind, "gateway not yet implemented");
-            Ok(())
+            let key = std::sync::Arc::new(auth::device::DeviceKey::load_or_create(
+                &cfg.device_key_path,
+            )?);
+            tracing::info!(
+                client_id = %key.client_id(),
+                public_key = %key.public_key_b64(),
+                "device identity"
+            );
+            let journal = std::sync::Arc::new(
+                gateway::journal::Journal::open(&cfg.journal_path).await?,
+            );
+            let streams = gateway::router::Router::new();
+            let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(4096);
+            let (connected_tx, connected_rx) = tokio::sync::watch::channel(false);
+            let link = gateway::link::LinkHandle::spawn(
+                cfg.clone(),
+                key,
+                inbound_tx,
+                connected_tx,
+            );
+            gateway::inbound::spawn(
+                cfg.clone(),
+                journal.clone(),
+                streams.clone(),
+                link.clone(),
+                inbound_rx,
+                connected_rx,
+            );
+            gateway::http::serve(gateway::http::GatewayState {
+                cfg,
+                journal,
+                streams,
+                link,
+            })
+            .await
         }
         Command::Relay => {
             let log = std::sync::Arc::new(relay::eventlog::EventLog::open(&cfg.eventlog_path).await?);
