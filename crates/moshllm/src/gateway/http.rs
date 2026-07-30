@@ -163,6 +163,9 @@ async fn count_tokens(
     };
     let _ = state.journal.record_request(&journaled).await;
     let mut rx = state.streams.register(id.clone(), credential.clone(), state.cfg.queue_limit);
+    // Covers normal return AND cancellation (client disconnect/timeout drops
+    // this handler's future mid-`await`) — see `StreamRegistration`.
+    let _registration = StreamRegistration { streams: state.streams.clone(), id: id.clone() };
 
     if state.link.is_connected() {
         let frame = Frame::StartRequest(StartRequest {
@@ -185,12 +188,17 @@ async fn count_tokens(
         }
     }
 
-    // Collect until the request reaches a terminal frame, then answer.
-    let mut collected = String::new();
-    while let Some(chunk) = rx.recv().await {
-        collected.push_str(&chunk);
-    }
-    state.streams.unregister(&id);
+    // Collect until the request reaches a terminal frame, then answer. Bounded
+    // by COUNT_TOKENS_TIMEOUT as a resource backstop — see its doc comment.
+    let collected = match tokio::time::timeout(COUNT_TOKENS_TIMEOUT, collect_until_closed(&mut rx))
+        .await
+    {
+        Ok(collected) => collected,
+        Err(_) => {
+            tracing::warn!(%id, "count_tokens timed out waiting for the relay");
+            return no_upstream_payload_response();
+        }
+    };
 
     // The relay forwards count_tokens' single JSON payload as one event.
     //
@@ -214,22 +222,133 @@ async fn count_tokens(
             .unwrap(),
         _ => {
             tracing::warn!(%id, "count_tokens produced no upstream payload");
-            let body = serde_json::json!({
-                "type": "error",
-                "error": {
-                    "type": "api_error",
-                    "message": "moshllm: upstream token count unavailable"
-                }
-            });
-            Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap()
+            no_upstream_payload_response()
         }
     }
 }
 
 fn header_str(map: &HeaderMap, name: &str) -> Option<String> {
     map.get(name).and_then(|v| v.to_str().ok()).map(|s| s.to_string())
+}
+
+/// Guarantees `Router::unregister` runs when `count_tokens` exits by any path —
+/// normal return, or the handler's future being dropped mid-`await` because
+/// Claude Code disconnected or the request timed out. Without this, only the
+/// normal-return path unregistered, so a cancelled request orphaned its
+/// `Router` entry (including its in-memory credential) until some unrelated
+/// terminal frame happened to remove it, and left the journal row `active` so
+/// a later reconnect redispatched it as a fresh, real upstream call for a
+/// client that had already left.
+///
+/// `Router::unregister` is synchronous, so a plain `Drop` impl is sufficient —
+/// there is no async-drop problem to work around.
+///
+/// Deliberately NOT used by `/v1/messages`: that handler hands its `rx` to the
+/// spawned pump in `ping_wrapped`, which outlives the handler on purpose. A
+/// guard scoped to `messages` would fire the moment the handler returns —
+/// right after spawning the pump — dropping the `Router` entry's `Sender` and
+/// ending the SSE stream immediately after headers are sent.
+struct StreamRegistration {
+    streams: StreamRouter,
+    id: RequestId,
+}
+
+impl Drop for StreamRegistration {
+    fn drop(&mut self) {
+        self.streams.unregister(&self.id);
+    }
+}
+
+/// Resource backstop for `count_tokens`'s collection loop, not a functional
+/// timeout competing with the client's own patience. Phase 0 measured Claude
+/// Code abandoning a ping-only stream at ~295s, and its `count_tokens`
+/// reactions are much faster than that, so 5 minutes sits well beyond any
+/// observed client behavior. This only fires when the client stays connected
+/// and the relay never answers at all — the design deliberately queues
+/// `count_tokens` during an outage rather than failing it fast, so this must
+/// not be shortened to something that could trip during a legitimate
+/// outage-and-reconnect.
+const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn collect_until_closed(rx: &mut tokio::sync::mpsc::Receiver<String>) -> String {
+    let mut collected = String::new();
+    while let Some(chunk) = rx.recv().await {
+        collected.push_str(&chunk);
+    }
+    collected
+}
+
+/// The Anthropic-shaped `502` returned whenever `count_tokens` has no honest
+/// answer to give — no upstream payload arrived, or the wait for one timed
+/// out. Both cases share this response so the client sees one consistent
+/// failure shape to retry against. Callers log the specific reason before
+/// calling this.
+fn no_upstream_payload_response() -> Response {
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "api_error",
+            "message": "moshllm: upstream token count unavailable"
+        }
+    });
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[cfg(test)]
+mod stream_registration_tests {
+    use super::*;
+
+    fn id(s: &str) -> RequestId {
+        RequestId::from_string(s.into())
+    }
+
+    #[tokio::test]
+    async fn unregisters_on_normal_drop() {
+        let streams = StreamRouter::new();
+        let req = id("req_1");
+        let _rx = streams.register(req.clone(), None, 8);
+        assert!(streams.is_active(&req));
+
+        {
+            let _guard = StreamRegistration { streams: streams.clone(), id: req.clone() };
+        }
+
+        assert!(!streams.is_active(&req), "guard must unregister when it goes out of scope");
+    }
+
+    /// Reproduces the defect this guard fixes: a client disconnect or timeout
+    /// drops the handler's future mid-`await`, the same way `tokio::task
+    /// ::JoinHandle::abort` drops a running task's future. Before the guard
+    /// existed, only `count_tokens`'s normal-return path called `unregister`,
+    /// so this exact scenario orphaned the `Router` entry (and its in-memory
+    /// credential) indefinitely.
+    #[tokio::test]
+    async fn unregisters_even_when_cancelled_mid_await() {
+        let streams = StreamRouter::new();
+        let req = id("req_1");
+        let _rx = streams.register(req.clone(), None, 8);
+        assert!(streams.is_active(&req));
+
+        let task_streams = streams.clone();
+        let task_id = req.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _guard = StreamRegistration { streams: task_streams, id: task_id };
+            let _ = started_tx.send(());
+            // Stands in for `collect_until_closed` awaiting a relay that
+            // never answers -- exactly what gets cancelled on client
+            // disconnect or timeout in the real handler.
+            std::future::pending::<()>().await;
+        });
+
+        started_rx.await.expect("task reached the guard before pending await");
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(!streams.is_active(&req), "cancellation must still run the guard's Drop");
+    }
 }
