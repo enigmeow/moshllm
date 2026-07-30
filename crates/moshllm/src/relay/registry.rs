@@ -1,9 +1,10 @@
-use crate::relay::eventlog::CreateOutcome;
+use crate::relay::eventlog::{CreateOutcome, EventLog};
 use crate::relay::ws::{send, RelayState};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::StreamExt;
-use moshllm_proto::{Frame, PingPong, RequestAck, RequestComplete, RequestId};
+use moshllm_proto::{Frame, PingPong, RequestAck, RequestComplete, RequestId, ResumeRequest};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -40,6 +41,122 @@ impl Drop for AttachedGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
     }
+}
+
+/// Handles one `Frame::ResumeRequest`: replay whatever's logged since the
+/// gateway's cursor, then -- if the request has already finished -- resend
+/// `RequestComplete` so a lost terminal frame is self-healing (see below).
+///
+/// Split out of `run_frame_loop`'s `select!` body for two reasons: it's
+/// independently testable without a WebSocket (see `tests::` below), and the
+/// read-order argument in the next paragraph is easier to state, and easier
+/// to keep correct under future edits, as a fact about one small function
+/// than as a fact buried in one match arm of a much larger loop.
+///
+/// ## Why `terminal_status` is read BEFORE `events_after`, not after
+///
+/// A second round of review on this same fix caught a second race, in the
+/// same class as the one `run_frame_loop`'s own doc comment describes:
+/// `events_after` and `terminal_status` are two independent, unsynchronized
+/// SQL reads, and `upstream::run` can complete the request -- persisting its
+/// final events, calling `mark_terminal`, and enqueueing those events into
+/// `out_rx` -- concurrently, on another task, at any point. The original
+/// (buggy) order read `events_after` first, then `terminal_status`. If the
+/// request finished in the gap between those two reads, `events_after`'s
+/// snapshot would miss the newly-committed tail events (they didn't exist
+/// yet when it ran) while `terminal_status`'s later read would already see
+/// `Completed`/`Failed`/`Canceled` -- so this function would send
+/// `RequestComplete` immediately, without ever having replayed the tail. On
+/// the gateway, `RequestComplete` triggers `streams.unregister` at once, so
+/// those tail events -- durably logged, and possibly still sitting queued in
+/// `out_rx` waiting for a later `select!` iteration -- would arrive at an
+/// already-unregistered stream and be silently dropped by `Router::emit`.
+/// Because `mark_terminal` has already run, the gateway's `load_active`
+/// never surfaces the request again either, so no future resume recovers
+/// it: a silent, unrecoverable content gap, reached by a different
+/// mechanism than the two bugs before it in this same area, but the same
+/// outcome.
+///
+/// The fix is to read `terminal_status` FIRST and `events_after` SECOND.
+/// This is safe because of an invariant that holds in every single code path
+/// through `upstream::run` (request-open failure, non-2xx status, mid-stream
+/// read error, an append that itself fails, and the normal completion path
+/// -- all five call `mark_terminal` only after every `append_event` call on
+/// that same path has already been `.await`ed, i.e. already committed; see
+/// `upstream.rs` for each): **`mark_terminal` for a given request never runs
+/// until every event that request will ever have has already committed.**
+/// So if this function's first read finds the request terminal, every one
+/// of its events is *already* committed by the time that read returns --
+/// which means the second read, `events_after` (which starts strictly after
+/// the first read's `.await` resolves, since this is all one sequential
+/// task), is guaranteed to observe a database state at least as fresh as
+/// what the first read saw, and therefore returns the complete set. If the
+/// first read instead finds the request NOT yet terminal, this function
+/// simply doesn't send a terminal frame, and whatever the request goes on to
+/// produce arrives normally -- live, through `out_rx`, or via a later
+/// resume -- exactly as before this fix.
+///
+/// `between_reads` is a test-only synchronization seam: production's one
+/// call site (in `run_frame_loop`) always passes a no-op (`|| async {}`), so
+/// it has zero effect there. A test can pass a closure that performs exactly
+/// the "request finishes in the gap" scenario above -- deterministically,
+/// not by racing real tasks and hoping the scheduler lands them in the right
+/// order -- because it runs, by construction, strictly between the two
+/// reads. See `tests::resume_delivers_a_tail_event_that_completes_between_the_terminal_and_events_reads`.
+async fn handle_resume<F, Fut>(
+    log: &EventLog,
+    r: ResumeRequest,
+    write_tx: &mpsc::Sender<Frame>,
+    between_reads: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let write_err = || anyhow::anyhow!("gateway writer task closed");
+
+    let terminal = log.terminal_status(&r.request_id).await?;
+
+    between_reads().await;
+
+    let events = log.events_after(&r.request_id, r.last_seen_server_seq).await?;
+    tracing::info!(
+        request_id = %r.request_id,
+        from = r.last_seen_server_seq,
+        count = events.len(),
+        "replaying"
+    );
+    for e in events {
+        write_tx.send(Frame::ServerEvent(e)).await.map_err(|_| write_err())?;
+    }
+
+    // Self-healing for terminal frames. `RequestComplete`/`RequestError` are
+    // each sent exactly once, live, by `upstream::run` when the request
+    // finishes -- and, like any other frame, can be lost in the narrow
+    // window where a connection's hold on `out_rx` changes hands (see
+    // `run_frame_loop`'s doc comment). Unlike a `ServerEvent`, there is no
+    // automatic replay of that specific frame: `events_after` only returns
+    // logged SSE events, and `gateway::inbound` only issues `ResumeRequest`
+    // once per reconnect, so nothing else would ever ask again.
+    // Reconstructing the original `RequestError` isn't possible here -- its
+    // `source`/`retryable`/`status_code` fields aren't persisted -- but the
+    // error's content was already logged as a plain `error` event and just
+    // replayed above, so resending `RequestComplete` for *any* terminal
+    // status (not only `Completed`) is enough to stop the client's stream
+    // from hanging forever without losing that content.
+    if let Some(terminal) = terminal {
+        write_tx
+            .send(Frame::RequestComplete(RequestComplete {
+                request_id: r.request_id,
+                final_server_seq: terminal.final_server_seq,
+                status: terminal.status,
+                upstream_message_id: terminal.upstream_message_id,
+            }))
+            .await
+            .map_err(|_| write_err())?;
+    }
+
+    Ok(())
 }
 
 /// Runs one gateway WebSocket connection: authenticate-then-loop, forwarding
@@ -236,50 +353,7 @@ pub async fn run_frame_loop(
                     }
 
                     Frame::ResumeRequest(r) => {
-                        let events = state
-                            .log
-                            .events_after(&r.request_id, r.last_seen_server_seq)
-                            .await?;
-                        tracing::info!(
-                            request_id = %r.request_id,
-                            from = r.last_seen_server_seq,
-                            count = events.len(),
-                            "replaying"
-                        );
-                        for e in events {
-                            write_tx.send(Frame::ServerEvent(e)).await.map_err(|_| write_err())?;
-                        }
-
-                        // Self-healing for terminal frames. `RequestComplete`/
-                        // `RequestError` are each sent exactly once, live, by
-                        // `upstream::run` when the request finishes -- and,
-                        // like any other frame, can be lost in the narrow
-                        // window where a connection's hold on `out_rx`
-                        // changes hands (see this function's doc comment).
-                        // Unlike a `ServerEvent`, there is no automatic
-                        // replay of that specific frame: `events_after` only
-                        // returns logged SSE events, and `gateway::inbound`
-                        // only issues `ResumeRequest` once per reconnect, so
-                        // nothing else would ever ask again. Reconstructing
-                        // the original `RequestError` isn't possible here --
-                        // its `source`/`retryable`/`status_code` fields
-                        // aren't persisted -- but the error's content was
-                        // already logged as a plain `error` event and just
-                        // replayed above, so resending `RequestComplete` for
-                        // *any* terminal status (not only `Completed`) is
-                        // enough to stop the client's stream from hanging
-                        // forever without losing that content.
-                        if let Some(terminal) = state.log.terminal_status(&r.request_id).await? {
-                            write_tx
-                                .send(Frame::RequestComplete(RequestComplete {
-                                    request_id: r.request_id,
-                                    final_server_seq: terminal.final_server_seq,
-                                    status: terminal.status,
-                                    upstream_message_id: terminal.upstream_message_id,
-                                }))
-                                .await
-                                .map_err(|_| write_err())?;
-                        }
+                        handle_resume(&state.log, r, &write_tx, || async {}).await?;
                     }
 
                     Frame::CancelRequest(c) => {
@@ -334,7 +408,94 @@ pub async fn run_frame_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::eventlog::EventLog;
+    use moshllm_proto::TerminalStatus;
     use std::time::Duration;
+
+    /// Reproduces, deterministically, the exact race a second round of
+    /// review caught: the request finishes -- its tail event commits and
+    /// `mark_terminal` runs -- strictly *between* `handle_resume`'s
+    /// `terminal_status` read and its `events_after` read. See
+    /// `handle_resume`'s doc comment for the full argument for why reading
+    /// `terminal_status` first (this function's actual, fixed order) is what
+    /// makes that safe.
+    ///
+    /// Deterministic by construction, not by racing real tasks and hoping
+    /// the scheduler lands them in the dangerous window: `between_reads` is
+    /// a synchronization seam `handle_resume` invokes at exactly the point
+    /// between its two reads, so the "concurrent completion" performed here
+    /// always lands there, every run, with no dependency on tokio's or
+    /// sqlx's internal scheduling behavior.
+    #[tokio::test]
+    async fn resume_delivers_a_tail_event_that_completes_between_the_terminal_and_events_reads() {
+        let log = EventLog::open_memory().await.unwrap();
+        let id = RequestId::from_string("req_1".into());
+        log.create_request(&id, "sha256:a", &vec![], "{}", "c").await.unwrap();
+        log.append_event(&id, "content_block_delta", &serde_json::json!({"index": 0}))
+            .await
+            .unwrap();
+
+        let (write_tx, mut write_rx) = mpsc::channel::<Frame>(8);
+        let r = ResumeRequest { request_id: id.clone(), last_seen_server_seq: 0 };
+
+        handle_resume(&log, r, &write_tx, || async {
+            // Runs strictly between handle_resume's two reads: the request
+            // finishes right in the gap the old (buggy) order was exposed
+            // to. Under the fixed order, `terminal_status` has ALREADY been
+            // read (and found not-yet-terminal) by the time this runs, so
+            // the still-to-come `events_after` read is what has to (and, by
+            // the invariant, must) pick up this tail event.
+            let seq = log
+                .append_event(&id, "message_stop", &serde_json::json!({"type": "message_stop"}))
+                .await
+                .unwrap();
+            log.mark_terminal(&id, TerminalStatus::Completed, seq, None).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        drop(write_tx);
+        let mut sent = Vec::new();
+        while let Some(f) = write_rx.recv().await {
+            sent.push(f);
+        }
+
+        // The critical property: no event is ever lost, no matter exactly
+        // when -- relative to this resume's two reads -- the request
+        // happens to finish. The tail event that committed strictly between
+        // the two reads must still be replayed, in order.
+        let event_names: Vec<&str> = sent
+            .iter()
+            .filter_map(|f| match f {
+                Frame::ServerEvent(e) => Some(e.event_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            event_names,
+            vec!["content_block_delta", "message_stop"],
+            "the tail event that committed between the two reads must still be replayed, \
+             in order, not silently dropped; got frames: {sent:?}"
+        );
+
+        // Whether `RequestComplete` accompanies *this* resume, or arrives
+        // moments later, live, through `out_rx` (`upstream::run` always
+        // sends it right after `mark_terminal`, unconditionally -- not
+        // modeled by this EventLog-only test), is secondary. This
+        // function's terminal check reflects what was true at the moment it
+        // ran -- not yet terminal, in this exact race outcome -- and
+        // deliberately does not re-check after replaying: re-checking would
+        // just reopen the same race one step further out, unboundedly.
+        // Losing events is the unrecoverable failure mode this fix closes;
+        // a `RequestComplete` arriving one round-trip later via the live
+        // channel is not a loss at all.
+        assert!(
+            matches!(sent.last(), Some(Frame::ServerEvent(_))),
+            "no RequestComplete is expected from this resume in this exact race outcome \
+             (the terminal_status read genuinely found the request not yet terminal); \
+             got: {sent:?}"
+        );
+    }
 
     /// Pins the exact property the train-tunnel acceptance test exercises
     /// end to end (HTTP -> gateway -> tunnel -> relay -> stub Anthropic,
