@@ -1,6 +1,7 @@
 mod config;
 mod gateway;
 mod headers;
+mod relay;
 
 use clap::{Parser, Subcommand};
 
