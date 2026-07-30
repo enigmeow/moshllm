@@ -4,6 +4,7 @@ use moshllm_proto::{
     Credential, Frame, Headers, RequestComplete, RequestError, RequestId, ServerEvent,
     TerminalStatus,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -36,6 +37,53 @@ pub fn parse_sse_block(block: &str) -> Option<(String, serde_json::Value)> {
     Some((name, value))
 }
 
+/// Enqueue `frame` for live delivery, or drop it, depending on whether a
+/// gateway connection is actually attached right now (`attached`, a clone of
+/// `RelayState::out_attached`; see its doc comment for the full argument).
+///
+/// - Nobody attached (mid-outage) and the channel is full: drop it. It was
+///   already durably logged before this call (every call site here persists
+///   first), so the moment a gateway reconnects, `ResumeRequest`'s replay
+///   picks it up from the log regardless. Blocking instead would stall this
+///   task's Anthropic read loop for the rest of the outage -- the opposite
+///   of the relay's entire purpose, which is to keep reading through one.
+/// - Someone attached and the channel is still full: that is a live,
+///   connected forwarder genuinely behind, not an absent one. There is no
+///   future resume coming to recover a frame dropped in that case -- a
+///   resume only fires on the *next* reconnect, not because delivery is
+///   merely slow while nominally still connected -- so this blocks and
+///   waits for room, matching the channel's original backpressure behavior.
+///
+/// `attached` is advisory (see `RelayState::out_attached`): it can be stale
+/// by a few instructions in either direction without affecting correctness,
+/// only which of the two safe behaviors above gets picked.
+async fn forward_or_drop(
+    out: &mpsc::Sender<Frame>,
+    attached: &Arc<AtomicBool>,
+    id: &RequestId,
+    frame: Frame,
+) {
+    match out.try_send(frame) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::debug!(%id, "gateway detached; continuing to record");
+        }
+        Err(mpsc::error::TrySendError::Full(frame)) => {
+            if attached.load(Ordering::Relaxed) {
+                if out.send(frame).await.is_err() {
+                    tracing::debug!(%id, "gateway detached; continuing to record");
+                }
+            } else {
+                tracing::debug!(
+                    %id,
+                    "out channel backlog full with no gateway attached; dropping the \
+                     live-forward copy (already durably logged; will be replayed on resume)"
+                );
+            }
+        }
+    }
+}
+
 /// Open the real Anthropic request and pump its SSE events into the log and out
 /// to the gateway. Terminal outcome is always signalled exactly once.
 pub async fn run(
@@ -46,6 +94,7 @@ pub async fn run(
     credential: Option<Credential>,
     log: Arc<EventLog>,
     out: mpsc::Sender<Frame>,
+    attached: Arc<AtomicBool>,
 ) {
     let url = format!("{}{}", anthropic_base(), path);
     let client = reqwest::Client::new();
@@ -179,20 +228,24 @@ pub async fn run(
             match log.append_event(&id, &name, &data).await {
                 Ok(seq) => {
                     last_seq = seq;
-                    if out
-                        .send(Frame::ServerEvent(ServerEvent {
+                    // See `forward_or_drop`'s doc comment: whether a full
+                    // channel here is safe to drop from (nobody attached; a
+                    // future resume replays from the log) or must be waited
+                    // out (someone attached and behind; no resume is coming)
+                    // depends on whether a gateway connection is currently
+                    // attached, not on a fixed policy either way.
+                    forward_or_drop(
+                        &out,
+                        &attached,
+                        &id,
+                        Frame::ServerEvent(ServerEvent {
                             request_id: id.clone(),
                             server_seq: seq,
                             event_name: name,
                             event_data: data,
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        // Gateway is gone. Keep reading Anthropic — that is the
-                        // entire point — but stop forwarding.
-                        tracing::debug!(%id, "gateway detached; continuing to record");
-                    }
+                        }),
+                    )
+                    .await;
                 }
                 Err(e) => {
                     // Persist-before-forward means an append failure here is
@@ -311,5 +364,72 @@ mod tests {
     fn has_non_empty_data_line_is_true_when_data_carries_content() {
         assert!(has_non_empty_data_line("event: x\ndata: {not json"));
         assert!(has_non_empty_data_line("data:{\"type\":\"ping\"}"));
+    }
+
+    // -- forward_or_drop ---------------------------------------------------
+    //
+    // Pins the exact backpressure decision `forward_or_drop` makes: drop
+    // without blocking when the channel is full and nobody is attached
+    // (safe -- a future resume replays from the durable log), but block
+    // until room frees up when the channel is full and someone IS attached
+    // (unsafe to drop -- no resume is coming to recover it while nominally
+    // still connected).
+
+    fn ping(nonce: &str) -> Frame {
+        Frame::Ping(moshllm_proto::PingPong { nonce: nonce.into() })
+    }
+
+    #[tokio::test]
+    async fn drops_without_blocking_when_full_and_nobody_attached() {
+        let (tx, mut rx) = mpsc::channel::<Frame>(1);
+        tx.try_send(ping("already-queued")).unwrap();
+        let attached = Arc::new(AtomicBool::new(false));
+        let id = RequestId::from_string("req_1".into());
+
+        // Must return promptly even though the channel stays full for its
+        // whole duration -- a real block here would stall the caller's
+        // Anthropic read loop for the rest of an outage.
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            forward_or_drop(&tx, &attached, &id, ping("dropped")),
+        )
+        .await
+        .expect("forward_or_drop must not block when nobody is attached");
+
+        let got = rx.try_recv().expect("the original queued frame must still be there");
+        assert!(matches!(got, Frame::Ping(p) if p.nonce == "already-queued"));
+        assert!(
+            rx.try_recv().is_err(),
+            "the second frame must have been dropped, not queued behind the first"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_until_room_when_full_and_attached() {
+        let (tx, mut rx) = mpsc::channel::<Frame>(1);
+        tx.try_send(ping("already-queued")).unwrap();
+        let attached = Arc::new(AtomicBool::new(true));
+        let id = RequestId::from_string("req_1".into());
+
+        let send_fut = forward_or_drop(&tx, &attached, &id, ping("waits-for-room"));
+        tokio::pin!(send_fut);
+
+        // Must NOT complete while the channel is still full and a
+        // connection is attached -- dropping here would lose the frame with
+        // no future resume to recover it.
+        tokio::select! {
+            _ = &mut send_fut => panic!("forward_or_drop must block while attached and full"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+
+        // Draining the original frame frees capacity; the pending send can
+        // now land instead of being dropped.
+        let first = rx.recv().await.unwrap();
+        assert!(matches!(first, Frame::Ping(p) if p.nonce == "already-queued"));
+        tokio::time::timeout(std::time::Duration::from_millis(500), send_fut)
+            .await
+            .expect("forward_or_drop must complete once room frees up");
+        let second = rx.recv().await.unwrap();
+        assert!(matches!(second, Frame::Ping(p) if p.nonce == "waits-for-room"));
     }
 }

@@ -22,6 +22,14 @@ pub struct EventLog {
     pool: SqlitePool,
 }
 
+/// A request's recorded terminal outcome. See `EventLog::terminal_status`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terminal {
+    pub status: TerminalStatus,
+    pub final_server_seq: u64,
+    pub upstream_message_id: Option<String>,
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS requests (
     request_id          TEXT PRIMARY KEY,
@@ -193,6 +201,47 @@ impl EventLog {
             });
         }
         Ok(out)
+    }
+
+    /// The terminal outcome previously recorded by `mark_terminal`, if any.
+    ///
+    /// Lets a `ResumeRequest` handler tell whether a request it's about to
+    /// replay events for already finished -- and, if so, resend a
+    /// completion signal itself instead of depending on the original
+    /// `RequestComplete`/`RequestError` frame having survived whatever
+    /// connection was live at the time (it may not have: see
+    /// `registry::run_frame_loop`'s doc comment on the narrow window where a
+    /// frame in flight during a connection handoff can be lost). This is
+    /// what makes resume self-healing for terminal state instead of
+    /// depending on a single frame delivery that has no replay of its own.
+    pub async fn terminal_status(&self, id: &RequestId) -> anyhow::Result<Option<Terminal>> {
+        let Some(row) = sqlx::query(
+            "SELECT terminal_status, final_server_seq, upstream_message_id
+             FROM requests WHERE request_id = ?1",
+        )
+        .bind(id.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let Some(status): Option<String> = row.get("terminal_status") else {
+            return Ok(None); // request exists but hasn't reached a terminal state yet
+        };
+        let status = match status.as_str() {
+            "completed" => TerminalStatus::Completed,
+            "canceled" => TerminalStatus::Canceled,
+            "failed" => TerminalStatus::Failed,
+            other => anyhow::bail!("unrecognized terminal_status {other:?} for {id}"),
+        };
+        let final_server_seq: Option<i64> = row.get("final_server_seq");
+        let upstream_message_id: Option<String> = row.get("upstream_message_id");
+        Ok(Some(Terminal {
+            status,
+            final_server_seq: final_server_seq.unwrap_or(0) as u64,
+            upstream_message_id,
+        }))
     }
 
     pub async fn mark_terminal(
@@ -479,6 +528,35 @@ mod tests {
         let id = RequestId::from_string("req_1".into());
         l.create_request(&id, "sha256:a", &headers(), "{}", "c").await.unwrap();
         assert!(l.events_after(&id, 999).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_status_is_none_for_an_active_request() {
+        let l = log().await;
+        let id = RequestId::from_string("req_1".into());
+        l.create_request(&id, "sha256:a", &headers(), "{}", "c").await.unwrap();
+        l.append_event(&id, "e", &serde_json::json!({})).await.unwrap();
+        assert_eq!(l.terminal_status(&id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn terminal_status_is_none_for_an_unknown_request() {
+        let l = log().await;
+        let id = RequestId::from_string("req_never_created".into());
+        assert_eq!(l.terminal_status(&id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn terminal_status_reflects_mark_terminal() {
+        let l = log().await;
+        let id = RequestId::from_string("req_1".into());
+        l.create_request(&id, "sha256:a", &headers(), "{}", "c").await.unwrap();
+        let seq = l.append_event(&id, "e", &serde_json::json!({})).await.unwrap();
+        l.mark_terminal(&id, TerminalStatus::Failed, seq, None).await.unwrap();
+        let terminal = l.terminal_status(&id).await.unwrap().expect("must be terminal now");
+        assert_eq!(terminal.status, TerminalStatus::Failed);
+        assert_eq!(terminal.final_server_seq, seq);
+        assert_eq!(terminal.upstream_message_id, None);
     }
 
     #[tokio::test]

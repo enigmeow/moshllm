@@ -15,12 +15,10 @@
 //!   transport-and-scheduling property that a storage-layer test cannot see
 //!   (`eventlog.rs` already covers ordering at the storage layer in its own
 //!   unit tests, so duplicating that here would be dead weight, not
-//!   coverage). It is currently `#[ignore]`d: it found a genuine product bug
-//!   rather than a test bug — see its own doc comment and
-//!   `task-17-report.md` for the full diagnosis. Every stage up through
-//!   ordered replay passes; completion after a post-reconnect event never
-//!   arrives, because the relay has no mechanism to reattach a pre-outage
-//!   upstream task's live forwarding to the reconnected session.
+//!   coverage). It used to be `#[ignore]`d: it found a genuine product bug
+//!   (post-reconnect live events were recorded but never delivered) rather
+//!   than a test bug — see its own doc comment, `task-17-report.md`, and
+//!   `fix-post-reconnect-delivery-report.md` for the full diagnosis and fix.
 //! - `no_duplicate_upstream_request_when_start_request_is_retried` asserts
 //!   against `CreateOutcome` directly, not a call count, so it cannot pass
 //!   by accident (see its own doc comment below).
@@ -239,39 +237,37 @@ async fn a_request_accepted_during_an_outage_gets_200_and_pings() {
 ///   assertion would also very likely fail first, since a second upstream
 ///   call opens a *second* stub connection at index 1, not index 0.
 ///
-/// CURRENTLY IGNORED — confirmed product bug, not a test bug (Task 17 report
-/// has the full writeup). Every stage up through [replay ordered] passes
-/// reliably; [completion] always times out waiting for `message_stop`. Root
-/// cause, verified by code reading plus repeated deterministic reproduction:
-/// `relay::registry::run_frame_loop` creates its `out_tx`/`out_rx` pair
-/// (registry.rs ~line 37) fresh per WebSocket connection and clones `out_tx`
-/// into each `upstream::run` task spawned under that connection
-/// (registry.rs ~line 126). When the link drops, that `run_frame_loop`
-/// returns and drops `out_rx`, permanently closing the channel; the
-/// `upstream::run` task (still running, still holding the real Anthropic
-/// stream open — the entire point) keeps appending events to the eventlog
-/// but every `out.send(...)` now fails, so it silently stops forwarding
-/// (upstream.rs's "gateway detached; continuing to record" path). On
-/// reconnect, `registry.rs` spins up a brand-new `run_frame_loop` with a
-/// brand-new `out_tx`/`out_rx` and an empty `tasks` map; `ResumeRequest`
-/// (registry.rs ~line 147) only replays what `events_after` already finds
-/// in the eventlog at that instant — there is no mechanism anywhere that
-/// reattaches the still-running, pre-outage `upstream::run` task's `out_tx`
-/// to the new connection. So any event that task generates *after* the
-/// reconnect (here, `message_stop`) is durably persisted but never
-/// delivered live, and `gateway::inbound`'s reconciliation only issues
-/// `ResumeRequest` once per reconnect (inbound.rs's `connected.changed()`
-/// loop), so nothing ever asks for it again. This is exactly the "train
-/// tunnel" scenario the project exists for, so it is Critical, not cosmetic.
-/// Fixing it requires a change under `crates/moshllm/src/relay/`, which is
-/// out of scope for this test-only task — left ignored rather than adjusted
-/// to assert weaker behavior, per the task brief's explicit instruction not
-/// to paper over a real product bug.
+/// FIXED — was `#[ignore]`d with a confirmed product bug diagnosis (see
+/// `task-17-report.md` and `fix-post-reconnect-delivery-report.md` for the
+/// full history). Every stage up through [replay ordered] always passed;
+/// [completion] used to time out waiting for `message_stop` because
+/// `relay::registry::run_frame_loop` created its `out_tx`/`out_rx` pair
+/// fresh per WebSocket connection and cloned `out_tx` into each
+/// `upstream::run` task spawned under that connection. When the link
+/// dropped, that `run_frame_loop` returned and dropped `out_rx`, permanently
+/// closing the channel; the still-running `upstream::run` task (deliberately
+/// kept alive — holding the real Anthropic stream open through the outage is
+/// the entire point) kept appending events to the eventlog but every
+/// `out.send(...)` failed, so it silently stopped forwarding. On reconnect,
+/// a brand-new `run_frame_loop` got a brand-new `out_tx`/`out_rx`; nothing
+/// reattached the pre-outage task's forwarding to it, so any event
+/// generated after the reconnect (here, `message_stop`) was persisted but
+/// never delivered, and `gateway::inbound` only issues `ResumeRequest` once
+/// per reconnect, so nothing asked for it again.
+///
+/// The fix hoists the `out_tx`/`out_rx` channel onto `RelayState` (created
+/// once in `serve_on`, shared for the process's lifetime) instead of
+/// per-connection, so an upstream task's `Sender` is always wired to a live
+/// `Receiver` regardless of how many times the gateway reconnects. Because
+/// `mpsc::Receiver` is single-consumer, the receiving half is
+/// `Arc<Mutex<Receiver<Frame>>>`; each connection's `run_frame_loop` locks it
+/// once, for its own lifetime, and drains it as one more arm of the same
+/// `select!` loop that already handles inbound frames (including
+/// `ResumeRequest`'s replay) -- deliberately NOT a separately spawned task,
+/// which would let live forwarding and replay call the write side
+/// concurrently and reorder events for the same `request_id`. See
+/// `registry::run_frame_loop`'s doc comment for the full argument.
 #[tokio::test]
-#[ignore = "confirmed product bug: relay::registry does not reattach a \
-            pre-outage upstream task's live forwarding after reconnect, so \
-            post-reconnect events (e.g. message_stop) are recorded but \
-            never delivered; see doc comment above and task-17-report.md"]
 async fn train_tunnel_outage_then_reconnect_replays_events_in_order_and_completes() {
     let mut h = Harness::start().await;
     let client = reqwest::Client::new();
@@ -372,6 +368,94 @@ async fn train_tunnel_outage_then_reconnect_replays_events_in_order_and_complete
         1,
         "stage [completion]: the outage-and-reconnect cycle must not have opened a second \
          upstream request -- that is real money"
+    );
+}
+
+/// A narrower, deterministic sibling of the train-tunnel test above: instead
+/// of the live event arriving *after* reconnect (racy to force from outside
+/// the relay), here the whole response -- content and `message_stop` --
+/// completes entirely *during* the outage, with nobody connected to receive
+/// any of it. This specifically exercises `registry::run_frame_loop`'s
+/// terminal-frame self-healing: `ResumeRequest`'s replay checks whether the
+/// request already reached a terminal state and resends a `RequestComplete`
+/// on its own if so, rather than depending solely on the original live
+/// `RequestComplete` frame -- which, unlike a `ServerEvent`, has no other
+/// replay of its own if it's ever lost in the handoff between connections
+/// (see `run_frame_loop`'s and `EventLog::terminal_status`'s doc comments).
+///
+/// Asserting only `body.contains("message_stop")` (as the train-tunnel test
+/// does for its own [completion] stage) would not catch a regression here:
+/// the content can arrive queued through `out_rx` even if `RequestComplete`
+/// specifically never does, leaving the client's SSE stream open forever
+/// with all the right text already in it. So this test additionally drains
+/// the reader to confirm the stream actually *closes* -- proof that
+/// `Frame::RequestComplete` reached the gateway and `streams.unregister` ran,
+/// not just that the event bytes did.
+#[tokio::test]
+async fn a_request_that_completes_entirely_during_an_outage_still_closes_the_stream_on_reconnect()
+{
+    let mut h = Harness::start().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/v1/messages", h.gateway_url))
+        .header("authorization", "Bearer test-token")
+        .header("anthropic-version", "2023-06-01")
+        .body(r#"{"model":"claude-opus-5","stream":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut rx = spawn_reader(resp);
+    let mut body = String::new();
+
+    assert!(
+        poll_until(Duration::from_secs(3), || h.anthropic.call_count() == 1).await,
+        "upstream request never opened"
+    );
+
+    h.drop_link();
+    assert!(
+        poll_until(Duration::from_secs(3), || !h.link_connected()).await,
+        "gateway<->relay link never actually went down"
+    );
+
+    // The entire response -- content, message_stop, and the upstream
+    // connection closing -- happens while nobody is attached to receive any
+    // of it. `upstream::run` keeps recording to the log throughout (that is
+    // the whole point), including the final `RequestComplete`.
+    h.anthropic.emit_to(0, &delta(0));
+    h.anthropic.emit_to(0, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+    h.anthropic.finish_one(0);
+
+    h.restore_link().await;
+    assert!(h.link_connected());
+
+    assert!(
+        read_until(&mut rx, &mut body, |b| b.contains("message_stop"), Duration::from_secs(5))
+            .await,
+        "message_stop, generated entirely during the outage, was never delivered after \
+         reconnect; got: {body}"
+    );
+
+    // The stream must actually end, not just deliver the SSE text and then
+    // hang forever waiting for a close that never comes.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while rx.recv().await.is_some() {}
+    })
+    .await
+    .is_ok();
+    assert!(
+        closed,
+        "the client's HTTP stream never closed after the request completed -- \
+         RequestComplete likely never reached the gateway, so the reader is stuck \
+         waiting for a close that will never arrive"
+    );
+
+    assert_eq!(
+        h.anthropic.call_count(),
+        1,
+        "the outage-and-reconnect cycle must not have opened a second upstream request"
     );
 }
 

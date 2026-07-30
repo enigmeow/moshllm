@@ -10,12 +10,22 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use moshllm_proto::{AuthChallenge, Frame, HelloAck};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Capacity of the relay-lifetime `out_tx`/`out_rx` channel (see
+/// `RelayState::out_tx`). Every `upstream::run` task, for every request, for
+/// the life of the process, sends into this one channel -- not per
+/// connection -- so it must comfortably outlast a single WebSocket's worth of
+/// traffic. 4096 matches the previous per-connection channel's capacity;
+/// revisit if v0's single-tenant assumption (one gateway, a handful of
+/// concurrent requests) ever changes.
+const OUT_CHANNEL_CAPACITY: usize = 4096;
 
 /// Ceiling on connections mid-handshake (upgraded but not yet authenticated).
 /// Each such connection can buffer up to `MAX_INBOUND_MESSAGE_BYTES` before the
@@ -34,6 +44,44 @@ pub struct RelayState {
     /// Bounds concurrent not-yet-authenticated connections. See
     /// `MAX_CONCURRENT_HANDSHAKES`.
     pub handshake_limiter: Arc<Semaphore>,
+    /// The sending half of the relay-lifetime frame channel every
+    /// `upstream::run` task forwards live events into. Created once in
+    /// `serve_on` and cloned into every upstream task regardless of which
+    /// (or whether any) gateway WebSocket connection is currently live.
+    ///
+    /// This is deliberately NOT per-connection. A per-connection channel
+    /// (the previous design) means an `upstream::run` task spawned under
+    /// connection N is holding a `Sender` whose `Receiver` dies the moment
+    /// connection N drops -- so after a reconnect (a brand-new connection
+    /// N+1 with its own fresh channel), that task's every subsequent send
+    /// fails silently forever, even though the task is deliberately kept
+    /// alive across the outage. Hoisting the channel here means the
+    /// `Sender` an upstream task holds is always wired to a live
+    /// `Receiver` for the whole process lifetime, so a send only ever
+    /// fails if the entire relay is shutting down.
+    pub out_tx: mpsc::Sender<Frame>,
+    /// The receiving half of the same channel. `mpsc::Receiver` is a single
+    /// consumer, so this is behind a `Mutex`: each `run_frame_loop` locks it
+    /// for exactly as long as its connection is the live one, drains it
+    /// from inside its own inbound-frame `select!` loop (not a separate
+    /// task -- see `registry::run_frame_loop`'s doc comment for why that
+    /// distinction matters for ordering), and releases it when it returns.
+    /// At most one connection ever holds the lock at a time, which is what
+    /// keeps delivery ordered across a reconnect.
+    pub out_rx: Arc<Mutex<mpsc::Receiver<Frame>>>,
+    /// True while some connection's `run_frame_loop` currently holds
+    /// `out_rx`'s lock -- i.e. while a gateway is actually attached and able
+    /// to receive live forwarding, as opposed to mid-outage with nobody
+    /// draining the channel at all. `upstream::run` reads this to decide
+    /// whether a full `out_tx` buffer is safe to drop from (nobody's
+    /// waiting on it; a future `ResumeRequest` will replay it from the log)
+    /// or must be blocked on (someone's actively attached and behind, and
+    /// no resume is coming to recover a frame dropped in that case). See
+    /// `upstream::forward_or_drop`. Best-effort/advisory only -- the
+    /// correctness guarantee always comes from persist-before-forward plus
+    /// replay, never from this flag being perfectly synchronized with the
+    /// mutex.
+    pub out_attached: Arc<AtomicBool>,
 }
 
 pub async fn serve(
@@ -55,7 +103,16 @@ pub async fn serve_on(
     devices: Arc<DeviceRegistry>,
 ) -> anyhow::Result<()> {
     let handshake_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
-    let state = RelayState { cfg, log, devices, handshake_limiter };
+    let (out_tx, out_rx) = mpsc::channel::<Frame>(OUT_CHANNEL_CAPACITY);
+    let state = RelayState {
+        cfg,
+        log,
+        devices,
+        handshake_limiter,
+        out_tx,
+        out_rx: Arc::new(Mutex::new(out_rx)),
+        out_attached: Arc::new(AtomicBool::new(false)),
+    };
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/link", get(upgrade))
