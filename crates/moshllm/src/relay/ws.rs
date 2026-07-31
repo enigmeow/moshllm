@@ -9,11 +9,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use moshllm_proto::{AuthChallenge, Frame, HelloAck};
+use moshllm_proto::{AuthChallenge, Frame, RequestId};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -82,6 +84,61 @@ pub struct RelayState {
     /// replay, never from this flag being perfectly synchronized with the
     /// mutex.
     pub out_attached: Arc<AtomicBool>,
+    /// Upstream `JoinHandle`s for in-flight requests, keyed by `RequestId`.
+    ///
+    /// Hoisted to `RelayState` for exactly the reason `out_tx`/`out_rx` were
+    /// (see C2 in the final review): this used to be a `HashMap` local to
+    /// `run_frame_loop`, created fresh per connection. After a reconnect a
+    /// new connection's map starts empty, so `CancelRequest`'s
+    /// `tasks.remove(&id)` found nothing, `abort()` never ran, and an
+    /// abandoned Anthropic stream kept generating -- and billing -- forever,
+    /// eventually overwriting an already-`Canceled` row with `Completed`.
+    /// Sharing one map across every connection this process ever serves
+    /// fixes that. Pruned by the background task `serve_on` spawns to drain
+    /// `done_rx` -- see that field's doc comment -- so this does not grow
+    /// for the life of the process.
+    pub tasks: Arc<StdMutex<HashMap<RequestId, JoinHandle<()>>>>,
+    /// Sending half of the process-lifetime "a request finished" channel.
+    /// Cloned into every upstream task spawned for `Frame::StartRequest`, the
+    /// same way `out_tx` is. Also hoisted for C2: the old per-connection
+    /// `done_tx`/`done_rx` pair had the identical problem `tasks` did -- a
+    /// task spawned under connection N held a `done_tx` wired to a receiver
+    /// that died with connection N, so its completion signal after a
+    /// reconnect went nowhere and its `tasks` entry was never pruned.
+    /// `serve_on` spawns exactly one long-lived task that drains the
+    /// matching `done_rx` and removes the finished request from `tasks`,
+    /// independent of which (if any) gateway connection is currently
+    /// attached -- pruning has no ordering dependency on WebSocket frame
+    /// delivery, unlike `out_rx`, so it does not need to run inside a
+    /// connection's own `select!` loop the way replay/live-forward do.
+    pub done_tx: mpsc::Sender<RequestId>,
+    /// The `AbortHandle` for whichever connection's frame loop is currently
+    /// registered as "the" live one, if any. See C1 in the final review.
+    ///
+    /// A gateway connection whose peer vanishes with no FIN and no RST (a
+    /// laptop's lid closing on Wi-Fi, the product's named case) leaves its
+    /// `run_frame_loop` parked forever on `stream.next()`, never returning
+    /// and therefore never dropping its `out_rx` `MutexGuard`. Before this
+    /// field existed, a *second*, genuinely healthy reconnect attempt had no
+    /// way to reclaim that lock except waiting for the wedged connection to
+    /// notice on its own -- which, for a true half-open socket, is bounded
+    /// only by the OS's TCP retransmission ceiling (on the order of 15
+    /// minutes), during which the gateway had already flipped `connected =
+    /// true` on `hello_ack` and silenced its own keepalive pings to Claude
+    /// Code. Total silence, believed healthy, for every open stream.
+    ///
+    /// `ws::session` evicts unconditionally: this relay is single-tenant (one
+    /// gateway), so a newly-authenticated connection always supersedes
+    /// whatever was here before -- there is no legitimate reason for two
+    /// live connections to exist at once, so there is nothing to lose by
+    /// always treating the newest one as authoritative. Eviction aborts the
+    /// predecessor's whole connection task, which -- being an ordinary Rust
+    /// future getting dropped -- releases every resource it owned, including
+    /// the `out_rx` `MutexGuard`, before the new connection proceeds to
+    /// acquire it. See `registry::run_frame_loop`'s own doc comment for the
+    /// bounded-lock backstop on top of this, and for why `hello_ack` is sent
+    /// only after that acquisition succeeds, not before.
+    pub current_conn: Arc<StdMutex<Option<AbortHandle>>>,
 }
 
 pub async fn serve(
@@ -104,6 +161,25 @@ pub async fn serve_on(
 ) -> anyhow::Result<()> {
     let handshake_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let (out_tx, out_rx) = mpsc::channel::<Frame>(OUT_CHANNEL_CAPACITY);
+
+    // See `RelayState::tasks`/`RelayState::done_tx`'s doc comments. Pruning
+    // has no ordering dependency on WebSocket frame delivery (unlike
+    // `out_rx`), so it runs in its own long-lived task rather than inside
+    // any one connection's `select!` loop -- it keeps working regardless of
+    // how many times the gateway reconnects, or whether it's connected at
+    // all right now.
+    let tasks: Arc<StdMutex<HashMap<RequestId, JoinHandle<()>>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+    let (done_tx, mut done_rx) = mpsc::channel::<RequestId>(OUT_CHANNEL_CAPACITY);
+    {
+        let tasks = tasks.clone();
+        tokio::spawn(async move {
+            while let Some(id) = done_rx.recv().await {
+                tasks.lock().unwrap().remove(&id);
+            }
+        });
+    }
+
     let state = RelayState {
         cfg,
         log,
@@ -112,6 +188,9 @@ pub async fn serve_on(
         out_tx,
         out_rx: Arc::new(Mutex::new(out_rx)),
         out_attached: Arc::new(AtomicBool::new(false)),
+        tasks,
+        done_tx,
+        current_conn: Arc::new(StdMutex::new(None)),
     };
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -193,7 +272,63 @@ async fn session(
     // (potentially long-lived) frame loop takes over.
     drop(handshake_permit);
 
-    crate::relay::registry::run_frame_loop(sink, stream, state, client_id).await
+    // C1: evict any predecessor connection and register this one, both under
+    // one lock acquisition so there is no window in which a third connection
+    // could see an empty slot and race this one. See `RelayState::current_conn`'s
+    // doc comment for why eviction is unconditional. Aborting an already
+    // -finished predecessor's handle is a harmless no-op, so this is safe to
+    // run even when there was nothing wedged at all.
+    //
+    // The frame loop itself is spawned as its own task specifically so this
+    // function has an `AbortHandle` to hand a *future* connection -- without
+    // that, the only handle available would be axum's own internal one for
+    // this whole upgrade callback, which we don't get to see (see the
+    // harness's `Tunnel` doc comment for the same "spawned tasks are not
+    // structured children" lesson learned the hard way in this project).
+    let handle = {
+        let mut slot = state.current_conn.lock().unwrap();
+        if let Some(prev) = slot.take() {
+            // Re-review fix (minor): eviction is unconditional -- see this
+            // function's own doc comment -- and runs on EVERY connection,
+            // including the ordinary case where the predecessor already
+            // exited cleanly moments ago and the slot just holds a stale,
+            // already-finished handle. Warning unconditionally there made
+            // this fire on every routine reconnect, indistinguishable from
+            // the one case it exists to signal: a predecessor that was
+            // genuinely still running -- i.e. actually wedged, per C1 --
+            // when this new connection had to abort it out from under
+            // itself. `is_finished()` is what tells those apart.
+            if !prev.is_finished() {
+                tracing::warn!(
+                    %client_id,
+                    "evicting a predecessor connection that never released out_rx -- see C1"
+                );
+            }
+            prev.abort();
+        }
+        let state_for_loop = state.clone();
+        let handle = tokio::spawn(crate::relay::registry::run_frame_loop(
+            sink,
+            stream,
+            state_for_loop,
+            client_id,
+        ));
+        *slot = Some(handle.abort_handle());
+        handle
+    };
+
+    match handle.await {
+        Ok(result) => result,
+        // Only reachable if THIS connection was itself evicted by an even
+        // newer one (or the task panicked) while it was attaching/running --
+        // not an error worth propagating as a session failure, since a
+        // successor is already taking over.
+        Err(e) if e.is_cancelled() => {
+            tracing::info!("connection superseded by a newer one");
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!("frame loop task panicked: {e}")),
+    }
 }
 
 /// Runs `hello` -> `auth_challenge` -> `auth_response` -> `hello_ack` and
@@ -220,13 +355,12 @@ async fn handshake(
 
     // 2. Issue the challenge.
     let nonce = verify::new_nonce();
-    let server_time = now_rfc3339();
     send(
         sink,
         &Frame::AuthChallenge(AuthChallenge {
             client_id: hello.client_id.clone(),
             nonce: nonce.clone(),
-            server_time: server_time.clone(),
+            server_time: now_rfc3339(),
         }),
     )
     .await?;
@@ -259,16 +393,16 @@ async fn handshake(
     }
     tracing::info!(client_id = %resp.client_id, "device authenticated");
 
-    // 4. Accept.
-    send(
-        sink,
-        &Frame::HelloAck(HelloAck {
-            protocol_version: PROTOCOL_VERSION,
-            relay_id: "relay_local".into(),
-            server_time,
-        }),
-    )
-    .await?;
+    // Deliberately does NOT send `hello_ack` here. `hello_ack` is what flips
+    // the gateway's own `connected` flag and, with it, silences its
+    // keepalive pings to Claude Code -- so sending it the moment signature
+    // verification succeeds, before this connection has actually attached to
+    // `out_rx` and can serve anything, is exactly the C1 bug from the final
+    // review: a wedged predecessor could make attachment (and therefore real
+    // service) arbitrarily delayed while the gateway already believes it's
+    // connected. `registry::run_frame_loop` sends `hello_ack` itself, only
+    // once it has successfully attached, computing its own `server_time` via
+    // `now_rfc3339()` at the point it actually sends the ack.
 
     Ok(resp.client_id)
 }

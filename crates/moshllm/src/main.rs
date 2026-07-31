@@ -53,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
             let journal = std::sync::Arc::new(
                 gateway::journal::Journal::open(&cfg.journal_path).await?,
             );
+            gateway::retention::spawn(journal.clone(), cfg.retention);
             let streams = gateway::router::Router::new();
             let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(4096);
             let (connected_tx, connected_rx) = tokio::sync::watch::channel(false);

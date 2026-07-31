@@ -76,8 +76,24 @@ async fn messages(
 
     let rx = state.streams.register(id.clone(), credential.clone(), state.cfg.queue_limit);
 
-    // Send now if the link is up; otherwise the reconnect path in Task 14 sends
-    // it. Either way the client already has a 200 and gets pings.
+    // Send now if the link is up; otherwise the reconnect path sends it.
+    // Either way the client already has a 200 and gets pings.
+    //
+    // I1 (final review): deliberately does NOT call `mark_sent_upstream`
+    // here, even when `state.link.send(frame)` returns true. `LinkHandle::send`
+    // only reports whether the frame was accepted into the *local* outbound
+    // channel -- not that the relay ever saw it. Marking `sent_upstream` on
+    // that local success used to mean: if the tunnel dropped between this
+    // call and the relay actually processing the frame, this request (and
+    // everything queued behind it) was discarded on reconnect as "stale by
+    // definition" (see `LinkHandle`'s outbound-queue drain), yet the journal
+    // already claimed it was sent -- so the gateway would send `ResumeRequest`
+    // for a `request_id` the relay never created. `handle_resume` finds no
+    // terminal status and no events for it and sends nothing back; the
+    // stream then pings forever with no reconnect ever able to recover it.
+    // `gateway::inbound`'s `Frame::RequestAck` handler is the correct
+    // signal -- it only fires once the relay has actually accepted (or
+    // rejected) the request -- and already calls `mark_sent_upstream`.
     if state.link.is_connected() {
         let frame = Frame::StartRequest(StartRequest {
             request_id: id.clone(),
@@ -94,9 +110,7 @@ async fn messages(
                 moshllm_proto::Credential::new("Bearer".into(), String::new())
             }),
         });
-        if state.link.send(frame) {
-            let _ = state.journal.mark_sent_upstream(&id).await;
-        }
+        state.link.send(frame);
     } else {
         tracing::info!(%id, "link down; request accepted and queued");
     }
@@ -171,7 +185,7 @@ fn ping_wrapped(
 
         // Claude Code closed the local request. Decide whether the relay needs
         // to hear about it at all.
-        let never_sent = journal
+        let not_yet_acked = journal
             .load_active()
             .await
             .ok()
@@ -180,19 +194,69 @@ fn ping_wrapped(
             })
             .unwrap_or(false);
 
-        if never_sent {
-            // Purely local: the relay has never seen this request, so cancelling
-            // means deleting it. Sending cancel_request would be worse than
-            // useless — the reconnect path would first have to start it.
+        if not_yet_acked {
+            // Re-review fix (Critical, billing leak reopened by I1): this
+            // flag is `!sent_upstream`, and since I1 removed the eager
+            // local mark, `sent_upstream` now means "a real `RequestAck`
+            // has come back from the relay" -- NOT "the relay has never
+            // seen this request". `LinkHandle::send` hands a frame to a
+            // local channel and returns immediately; the relay may already
+            // have run `create_request` (returning `Created`) and opened
+            // the real, billed Anthropic request in the round trip before
+            // its ack gets back here. If Claude Code disconnects in that
+            // window -- the exact moment a user hits Esc, an ordinary
+            // occurrence, not an edge case -- the old code below (`forget`
+            // alone) deleted the journal row with NOTHING sent or queued to
+            // tell the relay to stop: `load_active` can never surface a
+            // forgotten row again, so no future reconnect recovers it
+            // either, and Anthropic keeps generating and billing for a
+            // client that already left. That is C2's money case reopened
+            // through a different door by this same fix wave.
+            //
+            // `forget` still runs -- there is nothing local left to track
+            // either way -- but a `cancel_request` for this id is ALSO
+            // durably queued and, if the link happens to be up right now,
+            // sent immediately too (belt and suspenders: `queue_cancel`
+            // alone would only ever flush on a FUTURE connected transition,
+            // which may never come if the link stays healthy the whole
+            // time). Both are safe even in the genuinely-never-sent case:
+            // `registry.rs`'s `Frame::CancelRequest` handler is a true
+            // no-op for an unknown id -- `tasks.remove` returns `None`,
+            // `events_after` is empty, and `mark_terminal`'s `UPDATE`
+            // matches zero rows (verified against the current handler, not
+            // assumed) -- and harmless to run twice if both the immediate
+            // send and the later queued flush land: the same handler is
+            // idempotent, re-marking an already-`Canceled` id is a no-op UPDATE.
             let _ = journal.forget(&id).await;
-            tracing::info!(request_id = %id, "client disconnected; queued request dropped locally");
+            let _ = journal.queue_cancel(&id, "client_disconnected").await;
+            if link.is_connected() {
+                link.send(Frame::CancelRequest(moshllm_proto::CancelRequest {
+                    request_id: id.clone(),
+                    client_seq: 2,
+                    reason: "client_disconnected".into(),
+                }));
+            }
+            tracing::info!(
+                request_id = %id,
+                "client disconnected before this request's ack was confirmed; forgotten \
+                 locally and a cancel sent/queued in case it already reached the relay"
+            );
         } else if link.is_connected() {
             link.send(Frame::CancelRequest(moshllm_proto::CancelRequest {
                 request_id: id.clone(),
                 client_seq: 2,
                 reason: "client_disconnected".into(),
             }));
-            let _ = journal.mark_terminal(&id, "canceled").await;
+            // See the identical reasoning on inbound.rs's RequestComplete/
+            // RequestError handlers (I2 follow-up): a silent failure here
+            // leaves this row permanently in `load_active`.
+            if let Err(e) = journal.mark_terminal(&id, "canceled").await {
+                tracing::warn!(
+                    request_id = %id, error = %e,
+                    "failed to mark request terminal in the gateway journal -- it will \
+                     remain in load_active and never be purged"
+                );
+            }
         } else {
             let _ = journal.queue_cancel(&id, "client_disconnected").await;
             tracing::info!(request_id = %id, "client disconnected during outage; cancel queued");
@@ -249,9 +313,11 @@ async fn count_tokens(
                 moshllm_proto::Credential::new("Bearer".into(), String::new())
             }),
         });
-        if state.link.send(frame) {
-            let _ = state.journal.mark_sent_upstream(&id).await;
-        }
+        // I1 (final review): see the identical comment in `messages` above --
+        // `sent_upstream` is now marked only by `gateway::inbound`'s
+        // `Frame::RequestAck` handler, once the relay has actually accepted
+        // the request, not on local-channel acceptance here.
+        state.link.send(frame);
     }
 
     // Collect until the request reaches a terminal frame, then answer. Bounded
@@ -430,10 +496,11 @@ mod ping_wrapped_tests {
 
     /// A `LinkHandle` whose reconnect loop can never succeed (port 1 refuses
     /// immediately on loopback), so `is_connected()` stays false for the life
-    /// of the test. Its state is irrelevant to what this test checks — the
-    /// sample request is never-sent, so `ping_wrapped` takes the `forget`
-    /// branch regardless of link status. It exists only because `ping_wrapped`
-    /// needs a real `LinkHandle` value; there is no lighter constructor.
+    /// of the test. Below, this means the "send immediately too" half of the
+    /// `not_yet_acked` branch never fires -- only its always-safe
+    /// `forget`+`queue_cancel` half does, which is exactly what these tests
+    /// check. It exists only because `ping_wrapped` needs a real `LinkHandle`
+    /// value; there is no lighter constructor.
     fn doomed_link() -> LinkHandle {
         let tmp = std::env::temp_dir()
             .join(format!("moshllm-ping-wrapped-test-{}", RequestId::new()));
@@ -502,6 +569,93 @@ mod ping_wrapped_tests {
         assert!(
             journal.load_active().await.unwrap().is_empty(),
             "a never-sent request must be forgotten once disconnect is detected"
+        );
+    }
+
+    /// Re-review fix (Critical, I1 billing leak reopened): `!sent_upstream`
+    /// no longer means "the relay never saw this request" -- since I1,
+    /// `sent_upstream` only flips once a real `RequestAck` comes back, and
+    /// `LinkHandle::send` returns as soon as the frame is locally enqueued.
+    /// A client disconnect landing in the round-trip gap between those two
+    /// -- e.g. the moment a user hits Esc, an ordinary occurrence -- must
+    /// not just `forget` the row: the relay may already have created the
+    /// request and opened a real, billed Anthropic connection. This proves
+    /// the always-safe half of the fix: `queue_cancel` runs ALONGSIDE
+    /// `forget`, not instead of it, so a future reconnect (a real
+    /// `connected` transition, which -- unlike this test's `doomed_link` --
+    /// a genuine gateway will eventually see) still flushes a
+    /// `cancel_request` for this id even though the row itself is gone
+    /// locally. (The complementary "send immediately if already connected"
+    /// half of the same fix needs a live relay round trip to observe and
+    /// isn't exercised by this unit test; see the harness-level money-case
+    /// test in `tests/cancel.rs` for the abort itself. The exact ack-in-
+    /// flight race this fix closes is not itself reproduced deterministically
+    /// anywhere -- it is a genuine timing race in production between two
+    /// independently-scheduled tasks, and forcing it to land inside a test
+    /// window would either flake or require test-only instrumentation not
+    /// worth adding for this fix; said plainly rather than pretending
+    /// otherwise.)
+    #[tokio::test]
+    async fn a_disconnect_before_the_ack_arrives_queues_a_cancel_as_well_as_forgetting() {
+        let streams = StreamRouter::new();
+        let req = id("req_race");
+        let rx = streams.register(req.clone(), None, 8);
+
+        let journal = Arc::new(Journal::open_memory().await.unwrap());
+        journal
+            .record_request(&JournaledRequest {
+                request_id: req.clone(),
+                session_id: None,
+                agent_id: None,
+                parent_agent_id: None,
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                headers: vec![],
+                body: "{}".into(),
+                body_hash: "sha256:a".into(),
+                last_emitted_server_seq: 0,
+                // The row this fix is actually about: `sent_upstream` is
+                // false not because the request never reached the relay,
+                // but because -- in this test, by construction; in
+                // production, by an unlucky race -- its `RequestAck` simply
+                // hasn't arrived back yet.
+                sent_upstream: false,
+            })
+            .await
+            .unwrap();
+
+        let stream = ping_wrapped(
+            rx,
+            Duration::from_secs(60),
+            doomed_link(),
+            journal.clone(),
+            streams.clone(),
+            req.clone(),
+        );
+        drop(stream);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while streams.is_active(&req) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok(),
+            "disconnect was never detected"
+        );
+
+        assert!(
+            journal.load_active().await.unwrap().is_empty(),
+            "the local row must still be forgotten -- there is nothing left to resume locally"
+        );
+        let pending = journal.pending_cancels().await.unwrap();
+        assert!(
+            pending.iter().any(|(id, _)| *id == req),
+            "a cancel must ALSO be queued in case this request already reached the relay \
+             before its ack made it back -- without this, an in-flight-when-cancelled \
+             request keeps generating and billing forever with nothing left to stop it: \
+             got pending_cancels = {pending:?}"
         );
     }
 }

@@ -2,12 +2,24 @@ use crate::auth::device::DeviceKey;
 use crate::config::Config;
 use crate::relay::ws::PROTOCOL_VERSION;
 use futures_util::{SinkExt, StreamExt};
-use moshllm_proto::{AuthResponse, Frame, Hello};
+use moshllm_proto::{AuthResponse, Frame, Hello, PingPong};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+
+/// Cadence of this gateway's own periodic keepalive `Frame::Ping` over the
+/// `/link` WebSocket -- independent of `Config::ping_interval`, which paces
+/// an entirely different keepalive (SSE `ping` events to Claude Code, on the
+/// localhost connection). Exists so the relay's read-idle deadline
+/// (`relay::registry::LINK_IDLE_TIMEOUT`) has legitimate periodic traffic to
+/// reset against even when there is no in-flight request -- see C1 in the
+/// final review. Before this existed, the gateway sent nothing at all while
+/// idle, so the relay had no way to distinguish "quiet but fine" from
+/// "wedged" without either false-positive disconnecting a healthy idle link
+/// or never detecting a genuinely dead one.
+const LINK_PING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Reconnect delay for the given consecutive-failure count.
 pub fn backoff(attempt: u32) -> Duration {
@@ -182,7 +194,15 @@ async fn connect_once(
     // can be classified as a genuine mid-session drop (reset backoff) versus
     // a session accepted and immediately dropped with nothing exchanged
     // (treat like a failure) -- see `reconnect_decision`. WebSocket-level
-    // ping/pong is not application traffic and does not set it.
+    // ping/pong is not application traffic and does not set it -- and
+    // neither does this loop's own `Frame::Ping`/`Frame::Pong` keepalive
+    // exchange (see `LINK_PING_INTERVAL`'s doc comment): if it did, nearly
+    // every session would look like it exchanged "real" traffic within one
+    // interval of connecting, and `pump_exit_outcome`'s
+    // `ClosedWithoutTraffic` classification -- meant to catch a session that
+    // connected then was immediately and uselessly dropped -- would almost
+    // never fire, weakening backoff exactly when a flaky relay deserves it
+    // most.
     //
     // Both "nobody left to serve" doors -- the outbound `LinkHandle` being
     // gone and the inbound consumer's receiver being gone -- are routed
@@ -191,6 +211,8 @@ async fn connect_once(
     // neither door can be misclassified as a retryable close and reset
     // backoff into a reconnect storm.
     let mut saw_traffic = false;
+    let mut keepalive = tokio::time::interval(LINK_PING_INTERVAL);
+    keepalive.tick().await; // consume the immediate first tick; connecting itself proves liveness
     loop {
         tokio::select! {
             out = outbound_rx.recv() => match out {
@@ -200,10 +222,19 @@ async fn connect_once(
                 }
                 None => return Ok(pump_exit_outcome(true, false, saw_traffic)),
             },
+            _ = keepalive.tick() => {
+                send_frame(
+                    &mut sink,
+                    &Frame::Ping(PingPong { nonce: crate::auth::verify::new_nonce() }),
+                )
+                .await?;
+            }
             inb = stream.next() => match inb {
                 Some(Ok(Message::Text(t))) => {
                     let frame: Frame = serde_json::from_str(&t)?;
-                    saw_traffic = true;
+                    if !matches!(frame, Frame::Ping(_) | Frame::Pong(_)) {
+                        saw_traffic = true;
+                    }
                     if inbound.send(frame).await.is_err() {
                         return Ok(pump_exit_outcome(false, true, saw_traffic));
                     }

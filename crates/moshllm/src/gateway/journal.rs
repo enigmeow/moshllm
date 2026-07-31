@@ -4,6 +4,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 /// A request durably recorded by the gateway so it survives a tunnel outage.
 ///
@@ -54,6 +55,38 @@ CREATE TABLE IF NOT EXISTS pending_cancels (
 );
 "#;
 
+/// Additive migration run after `SCHEMA` on every open, file-backed or in
+/// memory. Re-review fix (Important, I2): `terminal_at` was originally added
+/// straight into `SCHEMA` above, copying the pattern `eventlog.rs` uses --
+/// but that precedent doesn't apply here. `eventlog.rs`'s `terminal_at`
+/// existed from that table's very first shipped shape, so every database
+/// that has ever run that code already has the column. This journal, by
+/// contrast, may already exist on a laptop from a build that predates
+/// `terminal_at` entirely: `CREATE TABLE IF NOT EXISTS` is a no-op against
+/// an existing table, so the column would silently never be added, every
+/// `mark_terminal` call would fail with "no such column: terminal_at", every
+/// call site swallows that error (`let _ =`), no request would ever be
+/// marked terminal, `load_active` would return every request ever made
+/// forever, and `purge_expired` would match nothing -- silently defeating
+/// I2 exactly where it matters, on a real laptop with real history, while
+/// looking completely fine on a fresh database in every test and on this
+/// development machine (no `~/.moshllm/gateway.db` predates this change
+/// here). `ALTER TABLE ADD COLUMN` against a table that already has the
+/// column is itself an error ("duplicate column name"), so that specific
+/// error is swallowed here -- and only that one, by exact substring match on
+/// the column name and "duplicate column"; any other failure still surfaces.
+async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
+    match sqlx::query("ALTER TABLE requests ADD COLUMN terminal_at TEXT").execute(pool).await {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e))
+            if e.message().contains("duplicate column name") && e.message().contains("terminal_at") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e).context("migrating requests.terminal_at"),
+    }
+}
+
 impl Journal {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
         let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
@@ -67,6 +100,7 @@ impl Journal {
             .busy_timeout(std::time::Duration::from_secs(5));
         let pool = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        migrate(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -76,6 +110,7 @@ impl Journal {
             .connect("sqlite::memory:")
             .await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        migrate(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -151,12 +186,40 @@ impl Journal {
     }
 
     pub async fn mark_terminal(&self, id: &RequestId, status: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE requests SET terminal_status = ?2 WHERE request_id = ?1")
-            .bind(id.as_str())
-            .bind(status)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE requests SET terminal_status = ?2, terminal_at = datetime('now')
+             WHERE request_id = ?1",
+        )
+        .bind(id.as_str())
+        .bind(status)
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    /// Delete terminal requests once they have aged past `retention`. Mirrors
+    /// `EventLog::purge_expired` on the relay side.
+    ///
+    /// I2 (final review): `relay::retention::spawn` already sweeps the
+    /// relay's event log, but nothing did the same for this journal --
+    /// so terminal requests, complete with full request bodies (the user's
+    /// prompts and source code), accumulated on the laptop's disk forever.
+    /// Spec §9.3 requires configurable local *and* cloud retention precisely
+    /// because these bodies are sensitive; this closes the local half.
+    /// Active requests are never touched regardless of age, same as the
+    /// relay side, so a long outage cannot lose a row `load_active` still
+    /// needs to reconcile once the link comes back.
+    pub async fn purge_expired(&self, retention: Duration) -> anyhow::Result<u64> {
+        let secs = retention.as_secs() as i64;
+        let res = sqlx::query(
+            "DELETE FROM requests
+             WHERE terminal_at IS NOT NULL
+               AND terminal_at <= datetime('now', printf('-%d seconds', ?1))",
+        )
+        .bind(secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     pub async fn queue_cancel(&self, id: &RequestId, reason: &str) -> anyhow::Result<()> {
@@ -218,6 +281,15 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "moshllm-journal-migrate-{}",
+            crate::auth::verify::new_nonce().replace(['/', '+'], "_")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn sample(id: &str) -> JournaledRequest {
         JournaledRequest {
@@ -302,5 +374,123 @@ mod tests {
             .await
             .unwrap();
         assert!(j.load_active().await.unwrap()[0].sent_upstream);
+    }
+
+    // -- purge_expired (I2, final review) -----------------------------
+    //
+    // Mirrors `eventlog.rs`'s own pair of nonzero-retention tests, and for
+    // the same reason: a test that only ever calls `purge_expired(Duration::
+    // ZERO)` exercises `terminal_at IS NOT NULL` but never the `-%d seconds`
+    // retention arithmetic itself, so a sign flip or a dropped offset would
+    // pass unnoticed (see Task 8's finding on the relay side, which this
+    // journal repeats structurally).
+
+    #[tokio::test]
+    async fn purge_keeps_active_requests_regardless_of_age() {
+        let j = Journal::open_memory().await.unwrap();
+        j.record_request(&sample("req_1")).await.unwrap();
+        assert_eq!(j.purge_expired(Duration::ZERO).await.unwrap(), 0);
+        assert_eq!(j.load_active().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_recent_terminal_requests_within_retention_window() {
+        let j = Journal::open_memory().await.unwrap();
+        let id = RequestId::from_string("req_1".into());
+        j.record_request(&sample("req_1")).await.unwrap();
+        j.mark_terminal(&id, "completed").await.unwrap();
+        // terminal_at is "now"; a 1-hour retention window has not elapsed yet.
+        assert_eq!(j.purge_expired(Duration::from_secs(3600)).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn purge_removes_terminal_requests_older_than_retention_window() {
+        let j = Journal::open_memory().await.unwrap();
+        let id = RequestId::from_string("req_1".into());
+        j.record_request(&sample("req_1")).await.unwrap();
+        j.mark_terminal(&id, "completed").await.unwrap();
+        // Backdate terminal_at to 2 hours ago so it falls outside a 1-hour
+        // retention window. Test-only direct SQL against the private pool --
+        // no production code needs this.
+        sqlx::query(
+            "UPDATE requests SET terminal_at = datetime('now', '-2 hours') WHERE request_id = ?1",
+        )
+        .bind(id.as_str())
+        .execute(&j.pool)
+        .await
+        .unwrap();
+        assert_eq!(j.purge_expired(Duration::from_secs(3600)).await.unwrap(), 1);
+        assert!(sqlx::query("SELECT 1 FROM requests WHERE request_id = ?1")
+            .bind(id.as_str())
+            .fetch_optional(&j.pool)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Re-review regression (Important, I2): `Journal::open` against a
+    /// database file that predates `terminal_at` entirely must still work --
+    /// `mark_terminal` must not fail, and `purge_expired` must actually be
+    /// able to find and remove what it marks. Simulates that old database by
+    /// hand-creating the table via `SCHEMA` directly (which, after this fix,
+    /// no longer includes `terminal_at` at all -- see `migrate`'s own doc
+    /// comment for why relying on `CREATE TABLE IF NOT EXISTS` alone would
+    /// silently never add it to a file that already exists) and bypassing
+    /// `migrate` before ever calling the real `Journal::open`.
+    #[tokio::test]
+    async fn open_migrates_a_pre_existing_database_missing_terminal_at() {
+        let dir = unique_temp_dir();
+        let path = dir.join("gateway.db");
+
+        {
+            let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
+                .unwrap()
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+            // The pre-`terminal_at` shape: SCHEMA with no migration applied.
+            sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+            pool.close().await;
+        }
+
+        // The real production path: open, which must run `migrate` and add
+        // the missing column, not silently proceed without it.
+        let j = Journal::open(&path).await.unwrap();
+        let id = RequestId::from_string("req_1".into());
+        j.record_request(&sample("req_1")).await.unwrap();
+
+        // Before this fix this failed with "no such column: terminal_at"
+        // and every call site swallowed it (`let _ =`), so nothing here
+        // would ever have surfaced the failure -- assert on the RESULT
+        // (Ok, and the row actually leaving `load_active`), not just that
+        // the call didn't panic.
+        j.mark_terminal(&id, "completed").await.unwrap();
+        assert!(
+            j.load_active().await.unwrap().is_empty(),
+            "mark_terminal must actually take effect against a migrated database"
+        );
+
+        // And retention must be able to find it via the now-real terminal_at.
+        sqlx::query(
+            "UPDATE requests SET terminal_at = datetime('now', '-2 hours') WHERE request_id = ?1",
+        )
+        .bind(id.as_str())
+        .execute(&j.pool)
+        .await
+        .unwrap();
+        assert_eq!(j.purge_expired(Duration::from_secs(3600)).await.unwrap(), 1);
+    }
+
+    /// `migrate` is called on every `open`/`open_memory`, including a
+    /// second time against a database that already has the column -- must
+    /// be a true no-op, not an error, so every ordinary restart doesn't fail.
+    #[tokio::test]
+    async fn migrate_is_idempotent_against_an_already_migrated_database() {
+        let dir = unique_temp_dir();
+        let path = dir.join("gateway.db");
+        Journal::open(&path).await.unwrap();
+        // Second open, same file: migrate runs again and must not error.
+        let j = Journal::open(&path).await.unwrap();
+        j.record_request(&sample("req_1")).await.unwrap();
+        assert_eq!(j.load_active().await.unwrap().len(), 1);
     }
 }

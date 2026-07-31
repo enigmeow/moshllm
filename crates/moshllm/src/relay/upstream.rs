@@ -118,6 +118,11 @@ pub async fn run(
                 .append_event(&id, "error", &serde_json::json!({"message": e.to_string()}))
                 .await
                 .unwrap_or(0);
+            // `registry.rs::handle_resume` relies on `mark_terminal` for a
+            // request never running until every `append_event` call on this
+            // path has already been awaited -- see its own doc comment for
+            // why. The `append_event` just above is this path's only one and
+            // has already resolved, so this call preserves that invariant.
             let _ = log.mark_terminal(&id, TerminalStatus::Failed, seq, None).await;
             let _ = out
                 .send(Frame::RequestError(RequestError {
@@ -144,6 +149,10 @@ pub async fn run(
             )
             .await
             .unwrap_or(0);
+        // Same invariant as the connect-failure path above: this path's only
+        // `append_event` (just above) has already been awaited, so
+        // `handle_resume`'s reliance on `mark_terminal` running only after
+        // every append on this path holds here too.
         let _ = log.mark_terminal(&id, TerminalStatus::Failed, seq, None).await;
         let _ = out
             .send(Frame::RequestError(RequestError {
@@ -180,6 +189,12 @@ pub async fn run(
                     .append_event(&id, "error", &serde_json::json!({"message": e.to_string()}))
                     .await
                     .unwrap_or(last_seq);
+                // Same invariant as the two terminal paths above: every
+                // content event this request will ever have was appended and
+                // awaited in a prior loop iteration before `stream.next()`
+                // ever returned this error, and this path's own "error"
+                // event append just above has also already resolved --
+                // `handle_resume` (registry.rs) depends on that ordering.
                 let _ = log
                     .mark_terminal(&id, TerminalStatus::Failed, seq, message_id.as_deref())
                     .await;
@@ -269,6 +284,13 @@ pub async fn run(
                         .append_event(&id, "error", &serde_json::json!({"message": message}))
                         .await
                         .unwrap_or(last_seq);
+                    // Same invariant as the other terminal paths in this
+                    // function: this "error" event append (the failed one is
+                    // never forwarded and never mistaken for having
+                    // persisted -- see the `Err(e)` comment above) has
+                    // already been awaited, so `handle_resume` (registry.rs)
+                    // still sees `mark_terminal` run only after every event
+                    // this request will ever have has committed.
                     let _ = log
                         .mark_terminal(&id, TerminalStatus::Failed, error_seq, message_id.as_deref())
                         .await;
@@ -288,6 +310,12 @@ pub async fn run(
         }
     }
 
+    // The normal-completion path: every content event was appended and
+    // awaited inside the loop above (the last one via the `Ok(seq) =>` arm)
+    // before the stream ever ran dry, so -- same invariant as this
+    // function's other four terminal paths -- `handle_resume` (registry.rs)
+    // sees `mark_terminal` run only after every event this request will
+    // ever have has committed.
     let _ = log
         .mark_terminal(&id, TerminalStatus::Completed, last_seq, message_id.as_deref())
         .await;

@@ -79,9 +79,24 @@ pub fn spawn(
                     }
 
                     Frame::RequestComplete(c) => {
-                        let _ = journal
-                            .mark_terminal(&c.request_id, c.status.as_str())
-                            .await;
+                        // Re-review fix (I2 follow-up): `mark_terminal`
+                        // failing here is not just a lost status update --
+                        // it means this row never leaves `load_active`
+                        // (every future reconnect re-dispatches it) and
+                        // never becomes eligible for `purge_expired` (a
+                        // privacy control silently disabled). A schema
+                        // mismatch is exactly the kind of failure that would
+                        // hit EVERY call here identically and previously had
+                        // no operator-visible signal at all (`let _ =`).
+                        if let Err(e) =
+                            journal.mark_terminal(&c.request_id, c.status.as_str()).await
+                        {
+                            tracing::warn!(
+                                request_id = %c.request_id, error = %e,
+                                "failed to mark request terminal in the gateway journal -- \
+                                 it will remain in load_active and never be purged"
+                            );
+                        }
                         streams.unregister(&c.request_id);
                         tracing::info!(request_id = %c.request_id, "request complete");
                     }
@@ -93,7 +108,15 @@ pub fn spawn(
                             &e.request_id,
                             sse::anthropic_error_event(&e.message, kind),
                         );
-                        let _ = journal.mark_terminal(&e.request_id, "failed").await;
+                        // See the identical comment on the RequestComplete
+                        // arm above.
+                        if let Err(err) = journal.mark_terminal(&e.request_id, "failed").await {
+                            tracing::warn!(
+                                request_id = %e.request_id, error = %err,
+                                "failed to mark request terminal in the gateway journal -- \
+                                 it will remain in load_active and never be purged"
+                            );
+                        }
                         streams.unregister(&e.request_id);
                         tracing::warn!(
                             request_id = %e.request_id,
